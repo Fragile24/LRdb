@@ -1,4 +1,4 @@
-package engine
+package db
 
 import (
 	"fmt"
@@ -26,69 +26,23 @@ type DB struct {
 	walPath           string
 	nextSSTableID     uint64
 	sstables          []*sstable.SSTableReader
-	maxLevel          int
+	memTableMaxLevel          int
 	memTableSizeLimit int64
 	compactionRunning bool
 	mu                sync.RWMutex
 }
 
-func OpenDB(walPath string, maxLevel int) (*DB, error) {
-	mem := memtable.NewSkipList(maxLevel)
-	if _, err := os.Stat(walPath); err == nil {
-		file, err := wal.OpenWALForRead(walPath)
-		if err != nil {
-			return nil, err
-		}
-		records, err := wal.ReadRecords(file)
-		file.Close()
-		if err != nil {
-			return nil, err
-		}
-		for _, rec := range records {
-			if rec.Deleted {
-				mem.Delete(rec.Key)
-			} else {
-				mem.Put(rec.Key, rec.Value)
-			}
-		}
+// OpenDB opens (or creates) a database stored alongside walPath.
+func OpenDB(walPath string, memTableMaxLevel int) (*DB, error) {
+	mem := memtable.NewSkipList(memTableMaxLevel)
+	if err := replayWAL(walPath, mem); err != nil {
+		return nil, err
 	}
 
 	dbDir := filepath.Dir(walPath)
-	files, err := os.ReadDir(dbDir)
-	var sstables []*sstable.SSTableReader
-	var nextSSTableID uint64 = 0
-
-	if err == nil {
-		var sstFiles []string
-		for _, file := range files {
-			if file.IsDir() {
-				continue
-			}
-			if strings.HasSuffix(file.Name(), ".sst.tmp") {
-				_ = os.Remove(filepath.Join(dbDir, file.Name()))
-				continue
-			}
-			if filepath.Ext(file.Name()) == ".sst" {
-				sstFiles = append(sstFiles, file.Name())
-			}
-		}
-		sort.Strings(sstFiles)
-
-		for _, sstFile := range sstFiles {
-			var sstID uint64
-			if _, errScan := fmt.Sscanf(sstFile, "%d.sst", &sstID); errScan == nil {
-				if sstID >= nextSSTableID {
-					nextSSTableID = sstID + 1
-				}
-			}
-
-			fullPath := filepath.Join(dbDir, sstFile)
-			reader, errOpen := sstable.OpenSSTableReader(fullPath)
-			if errOpen != nil {
-				return nil, errOpen
-			}
-			sstables = append(sstables, reader)
-		}
+	sstables, nextSSTableID, err := loadSSTables(dbDir)
+	if err != nil {
+		return nil, err
 	}
 
 	w, err := wal.NewWAL(walPath)
@@ -101,9 +55,76 @@ func OpenDB(walPath string, maxLevel int) (*DB, error) {
 		walPath:           walPath,
 		nextSSTableID:     nextSSTableID,
 		sstables:          sstables,
-		maxLevel:          maxLevel,
+		memTableMaxLevel:          memTableMaxLevel,
 		memTableSizeLimit: defaultMemTableSizeLimit,
 	}, nil
+}
+
+// Put inserts or updates key.
+// loadSSTables reads SSTable files from dbDir, removing temp files.
+func loadSSTables(dbDir string) ([]*sstable.SSTableReader, uint64, error) {
+	files, err := os.ReadDir(dbDir)
+	if err != nil {
+		return nil, 0, nil
+	}
+
+	var sstFiles []string
+	for _, file := range files {
+		if file.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(file.Name(), ".sst.tmp") {
+			_ = os.Remove(filepath.Join(dbDir, file.Name()))
+			continue
+		}
+		if filepath.Ext(file.Name()) == ".sst" {
+			sstFiles = append(sstFiles, file.Name())
+		}
+	}
+	sort.Strings(sstFiles)
+
+	var sstables []*sstable.SSTableReader
+	var nextSSTableID uint64
+	for _, sstFile := range sstFiles {
+		var sstID uint64
+		if _, errScan := fmt.Sscanf(sstFile, "%d.sst", &sstID); errScan == nil {
+			if sstID >= nextSSTableID {
+				nextSSTableID = sstID + 1
+			}
+		}
+
+		fullPath := filepath.Join(dbDir, sstFile)
+		reader, errOpen := sstable.OpenSSTableReader(fullPath)
+		if errOpen != nil {
+			return nil, 0, errOpen
+		}
+		sstables = append(sstables, reader)
+	}
+	return sstables, nextSSTableID, nil
+}
+
+// replayWAL applies persisted records into mem.
+func replayWAL(walPath string, mem *memtable.SkipList) error {
+	if _, err := os.Stat(walPath); err != nil {
+		return nil
+	}
+	file, err := wal.OpenWALForRead(walPath)
+	if err != nil {
+		return err
+	}
+	records, err := wal.ReadRecords(file)
+	file.Close()
+	if err != nil {
+		return err
+	}
+	for _, rec := range records {
+		if rec.Deleted {
+			mem.Delete(rec.Key)
+		} else {
+			mem.Put(rec.Key, rec.Value)
+		}
+	}
+	return nil
 }
 
 func (db *DB) Put(key string, value []byte) error {
@@ -114,7 +135,11 @@ func (db *DB) Put(key string, value []byte) error {
 	}
 
 	db.memTable.Put(key, value)
-	triggerFlush := db.rotateMemtableIfNeededLocked()
+	triggerFlush := db.memTable.Size() >= db.memTableSizeLimit && db.immutableMemtable == nil
+	if triggerFlush {
+		db.immutableMemtable = db.memTable
+		db.memTable = memtable.NewSkipList(db.memTableMaxLevel)
+	}
 	db.mu.Unlock()
 
 	if triggerFlush {
@@ -124,6 +149,7 @@ func (db *DB) Put(key string, value []byte) error {
 	return nil
 }
 
+// Delete marks key as deleted.
 func (db *DB) Delete(key string) error {
 	db.mu.Lock()
 	if err := db.wal.WriteDelete(key); err != nil {
@@ -132,7 +158,11 @@ func (db *DB) Delete(key string) error {
 	}
 
 	db.memTable.Delete(key)
-	triggerFlush := db.rotateMemtableIfNeededLocked()
+	triggerFlush := db.memTable.Size() >= db.memTableSizeLimit && db.immutableMemtable == nil
+	if triggerFlush {
+		db.immutableMemtable = db.memTable
+		db.memTable = memtable.NewSkipList(db.memTableMaxLevel)
+	}
 	db.mu.Unlock()
 
 	if triggerFlush {
@@ -140,16 +170,6 @@ func (db *DB) Delete(key string) error {
 	}
 
 	return nil
-}
-
-func (db *DB) rotateMemtableIfNeededLocked() bool {
-	if db.memTable.Size() < db.memTableSizeLimit || db.immutableMemtable != nil {
-		return false
-	}
-
-	db.immutableMemtable = db.memTable
-	db.memTable = memtable.NewSkipList(db.maxLevel)
-	return true
 }
 
 func (db *DB) flushAsync() {
@@ -160,10 +180,10 @@ func (db *DB) flushAsync() {
 	}()
 }
 
+// Get returns the value for key.
 func (db *DB) Get(key string) ([]byte, bool) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	// 1. Search active memtable
 	if entry, found := db.memTable.GetEntry(key); found {
 		if entry.Deleted {
 			return nil, false
@@ -171,7 +191,6 @@ func (db *DB) Get(key string) ([]byte, bool) {
 		return entry.Value, true
 	}
 
-	// 2. Search immutable memtable
 	if db.immutableMemtable != nil {
 		if entry, found := db.immutableMemtable.GetEntry(key); found {
 			if entry.Deleted {
@@ -181,7 +200,6 @@ func (db *DB) Get(key string) ([]byte, bool) {
 		}
 	}
 
-	// 3. Search SSTables on disk (newest to oldest)
 	for i := len(db.sstables) - 1; i >= 0; i-- {
 		if entry, found, err := db.sstables[i].GetEntry(key); err == nil && found {
 			if entry.Deleted {
@@ -193,6 +211,7 @@ func (db *DB) Get(key string) ([]byte, bool) {
 
 	return nil, false
 }
+// Flush writes the immutable memtable to disk.
 func (db *DB) Flush() error {
 	db.mu.Lock()
 	if db.immutableMemtable == nil {
@@ -277,7 +296,11 @@ func (db *DB) compactSSTables(readers []*sstable.SSTableReader, sstPath string) 
 
 	var newReader *sstable.SSTableReader
 	if len(keys) > 0 {
-		reader, err := writeCompactedSSTable(sstPath, keys, latest)
+		compactedEntries := make([]sstable.Entry, 0, len(keys))
+		for _, key := range keys {
+			compactedEntries = append(compactedEntries, latest[key])
+		}
+		reader, err := writeSSTableAtomically(sstPath, compactedEntries)
 		if err != nil {
 			_ = os.Remove(sstPath)
 			return err
@@ -316,14 +339,6 @@ func (db *DB) compactSSTables(readers []*sstable.SSTableReader, sstPath string) 
 		}
 	}
 	return firstErr
-}
-
-func writeCompactedSSTable(sstPath string, keys []string, entries map[string]sstable.Entry) (*sstable.SSTableReader, error) {
-	compactedEntries := make([]sstable.Entry, 0, len(keys))
-	for _, key := range keys {
-		compactedEntries = append(compactedEntries, entries[key])
-	}
-	return writeSSTableAtomically(sstPath, compactedEntries)
 }
 
 func writeSSTableAtomically(sstPath string, entries []sstable.Entry) (*sstable.SSTableReader, error) {
@@ -366,6 +381,7 @@ func writeSSTableAtomically(sstPath string, entries []sstable.Entry) (*sstable.S
 	return sstable.OpenSSTableReader(sstPath)
 }
 
+// Close releases database resources.
 func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()

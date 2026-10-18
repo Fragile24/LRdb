@@ -1,6 +1,10 @@
 package memtable
 
-import "math/rand"
+import (
+	"math/rand"
+
+	"github.com/ViMinhThang/LRdb/internal/record"
+)
 
 type Node struct {
 	key     string
@@ -9,11 +13,7 @@ type Node struct {
 	forward []*Node
 }
 
-type Entry struct {
-	Key     string
-	Value   []byte
-	Deleted bool
-}
+type Entry = record.Entry
 
 type SkipList struct {
 	head     *Node
@@ -31,12 +31,8 @@ func NewSkipList(maxLevel int) *SkipList {
 	}
 }
 
-// Hàm này để quyết định 1 key sẽ nằm ở level nào dựa trên quyết định ngẫu nhiên
-// level 1: 50%
-// level 2: 25%
-// level 3: 12.5%
-// level 4: 6.25%
-// Giữ tầng nhỏ thì nhiều node.
+// randomLevel picks a skip-list height for a new node.
+// Level 1: 50%, level 2: 25%, level 3: 12.5%, ...
 func (sl *SkipList) randomLevel() int {
 	lvl := 1
 
@@ -140,14 +136,6 @@ func (it *Iterator) Next() bool {
 
 func (it *Iterator) Key() string {
 	return it.current.key
-}
-
-func (it *Iterator) Value() []byte {
-	return it.current.value
-}
-
-func (it *Iterator) Deleted() bool {
-	return it.current.deleted
 }
 
 func (it *Iterator) Entry() Entry {

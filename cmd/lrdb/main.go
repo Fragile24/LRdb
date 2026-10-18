@@ -6,7 +6,7 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/ViMinhThang/LRdb/internal/engine"
+	"github.com/ViMinhThang/LRdb/internal/db"
 )
 
 type PutRequest struct {
@@ -16,7 +16,7 @@ type PutRequest struct {
 
 func main() {
 	// 1. Open/initialize the database engine
-	db, err := engine.OpenDB("wal.log", 10)
+	db, err := db.OpenDB("wal.log", 10)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)
 	}
