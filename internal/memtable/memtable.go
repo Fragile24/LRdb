@@ -1,8 +1,6 @@
 package memtable
 
 import (
-	"math/rand"
-
 	"github.com/ViMinhThang/LRdb/internal/record"
 )
 
@@ -20,6 +18,7 @@ type SkipList struct {
 	maxLevel int
 	level    int
 	size     int64
+	rng      uint64
 }
 
 func NewSkipList(maxLevel int) *SkipList {
@@ -27,7 +26,7 @@ func NewSkipList(maxLevel int) *SkipList {
 		head:     &Node{forward: make([]*Node, maxLevel)},
 		maxLevel: maxLevel,
 		level:    1,
-		size:     0,
+		rng:      0x9e3779b97f4a7c15,
 	}
 }
 
@@ -35,8 +34,13 @@ func NewSkipList(maxLevel int) *SkipList {
 // Level 1: 50%, level 2: 25%, level 3: 12.5%, ...
 func (sl *SkipList) randomLevel() int {
 	lvl := 1
-
-	for rand.Float64() < 0.5 && lvl < sl.maxLevel {
+	for lvl < sl.maxLevel {
+		sl.rng ^= sl.rng << 13
+		sl.rng ^= sl.rng >> 7
+		sl.rng ^= sl.rng << 17
+		if sl.rng&1 == 0 {
+			break
+		}
 		lvl++
 	}
 	return lvl
