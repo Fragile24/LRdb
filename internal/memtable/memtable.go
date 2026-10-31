@@ -1,20 +1,18 @@
 package memtable
 
-import (
-	"github.com/ViMinhThang/LRdb/internal/record"
-)
+import "github.com/ViMinhThang/LRdb/internal/record"
 
-type Node struct {
+type node struct {
 	key     string
 	value   []byte
 	deleted bool
-	forward []*Node
+	forward []*node
 }
 
 type Entry = record.Entry
 
 type SkipList struct {
-	head     *Node
+	head     *node
 	maxLevel int
 	level    int
 	size     int64
@@ -23,15 +21,14 @@ type SkipList struct {
 
 func NewSkipList(maxLevel int) *SkipList {
 	return &SkipList{
-		head:     &Node{forward: make([]*Node, maxLevel)},
+		head:     &node{forward: make([]*node, maxLevel)},
 		maxLevel: maxLevel,
 		level:    1,
 		rng:      0x9e3779b97f4a7c15,
 	}
 }
 
-// randomLevel picks a skip-list height for a new node.
-// Level 1: 50%, level 2: 25%, level 3: 12.5%, ...
+// randomLevel picks a skip-list height: level 1 is 50%, level 2 is 25%, and so on.
 func (sl *SkipList) randomLevel() int {
 	lvl := 1
 	for lvl < sl.maxLevel {
@@ -46,71 +43,48 @@ func (sl *SkipList) randomLevel() int {
 	return lvl
 }
 
-func (sl *SkipList) Put(key string, value []byte) {
-	sl.putEntry(key, value, false)
-}
+func (sl *SkipList) Put(entry Entry) {
+	update := make([]*node, sl.maxLevel)
+	curr := sl.findLessThan(entry.Key, update).forward[0]
 
-func (sl *SkipList) Delete(key string) {
-	sl.putEntry(key, nil, true)
-}
-
-func (sl *SkipList) putEntry(key string, value []byte, deleted bool) {
-	update := make([]*Node, sl.maxLevel)
-
-	curr := sl.findLessThan(key, update)
-
-	curr = curr.forward[0]
-	// nếu là update
-	if curr != nil && curr.key == key {
-		oldSize := int64(len(curr.value))
-		curr.value = value
-		curr.deleted = deleted
-		sl.size += int64(len(value)) - oldSize
+	if curr != nil && curr.key == entry.Key {
+		sl.size += int64(len(entry.Value)) - int64(len(curr.value))
+		curr.value = entry.Value
+		curr.deleted = entry.Deleted
 		return
 	}
 
 	newLevel := sl.randomLevel()
-
 	if newLevel > sl.level {
 		for i := sl.level; i < newLevel; i++ {
 			update[i] = sl.head
 		}
 		sl.level = newLevel
 	}
-	newNode := &Node{
-		key:     key,
-		value:   value,
-		deleted: deleted,
-		forward: make([]*Node, newLevel),
+
+	newNode := &node{
+		key:     entry.Key,
+		value:   entry.Value,
+		deleted: entry.Deleted,
+		forward: make([]*node, newLevel),
 	}
 	for i := 0; i < newLevel; i++ {
 		newNode.forward[i] = update[i].forward[i]
 		update[i].forward[i] = newNode
 	}
-	sl.size += int64(len(key) + len(value))
+	sl.size += int64(len(entry.Key) + len(entry.Value))
 }
 
-func (sl *SkipList) Get(key string) ([]byte, bool) {
-	entry, found := sl.GetEntry(key)
-	if !found || entry.Deleted {
-		return nil, false
-	}
-	return entry.Value, true
-}
-
-func (sl *SkipList) GetEntry(key string) (Entry, bool) {
-	curr := sl.findLessThan(key, nil)
-	curr = curr.forward[0]
-
+func (sl *SkipList) Get(key string) (Entry, bool) {
+	curr := sl.findLessThan(key, nil).forward[0]
 	if curr != nil && curr.key == key {
 		return Entry{Key: curr.key, Value: curr.value, Deleted: curr.deleted}, true
 	}
 	return Entry{}, false
 }
 
-func (sl *SkipList) findLessThan(key string, update []*Node) *Node {
+func (sl *SkipList) findLessThan(key string, update []*node) *node {
 	curr := sl.head
-
 	for i := sl.level - 1; i >= 0; i-- {
 		for curr.forward[i] != nil && curr.forward[i].key < key {
 			curr = curr.forward[i]
@@ -122,32 +96,14 @@ func (sl *SkipList) findLessThan(key string, update []*Node) *Node {
 	return curr
 }
 
+func (sl *SkipList) Entries() []Entry {
+	var entries []Entry
+	for n := sl.head.forward[0]; n != nil; n = n.forward[0] {
+		entries = append(entries, Entry{Key: n.key, Value: n.value, Deleted: n.deleted})
+	}
+	return entries
+}
+
 func (sl *SkipList) Size() int64 {
 	return sl.size
-}
-
-type Iterator struct {
-	current *Node
-}
-
-func (sl *SkipList) NewIterator() *Iterator {
-	return &Iterator{current: sl.head.forward[0]}
-}
-
-func (it *Iterator) Next() bool {
-	return it.current != nil
-}
-
-func (it *Iterator) Key() string {
-	return it.current.key
-}
-
-func (it *Iterator) Entry() Entry {
-	return Entry{Key: it.current.key, Value: it.current.value, Deleted: it.current.deleted}
-}
-
-func (it *Iterator) Advance() {
-	if it.current != nil {
-		it.current = it.current.forward[0]
-	}
 }
