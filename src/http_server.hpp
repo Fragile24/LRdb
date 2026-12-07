@@ -20,11 +20,7 @@ struct PutRequest {
     std::string value;
 };
 
-// Parses a JSON object matching {"key": "...", "value": "..."}.
-// Throws std::runtime_error on invalid JSON or invalid field types.
 PutRequest ParsePutRequest(std::string_view json);
-
-// Decodes a URL query component (+ -> space, %XX -> byte).
 std::string UrlDecode(std::string_view encoded);
 
 struct HttpRequest {
@@ -45,34 +41,18 @@ struct HttpResponse {
 
 class HttpServer {
 public:
-    enum class ServerState : uint8_t {
-        kIdle = 0,
-        kBound = 1,
-        kServing = 2,
-        kStopping = 3,
-        kStopped = 4,
-    };
-
+    enum class ServerState : uint8_t { kIdle, kBound, kServing, kStopping, kStopped };
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
     HttpServer();
     ~HttpServer() noexcept;
-
     HttpServer(const HttpServer&) = delete;
     HttpServer& operator=(const HttpServer&) = delete;
 
     void Handle(std::string method, std::string path, Handler handler);
-
-    // Binds and starts listening. Pass port = 0 for an ephemeral port.
-    // Returns the bound port number.
     uint16_t Bind(const std::string& host, uint16_t port);
-
-    // Runs the poll()-driven accept loop until Stop() is called, then joins all workers.
     void Serve();
-
-    // Async-signal-safe lock-free state transition + pipe2/wakeup signal to stop Serve().
     void Stop() noexcept;
-
     ServerState State() const noexcept { return state_.load(std::memory_order_acquire); }
 
 private:
@@ -83,22 +63,16 @@ private:
     using SocketHandle = int;
     static constexpr SocketHandle kInvalidSocket = -1;
 #endif
-
     static constexpr size_t kMaxPendingClients = 1024;
 
-    struct Route {
-        std::string method;
-        std::string path;
-        Handler handler;
-    };
+    struct Route { std::string method, path; Handler handler; };
 
     void InitWakeChannel();
     void DrainWakeChannel() noexcept;
     void SignalWakeChannel() noexcept;
     void CloseWakeChannel() noexcept;
-
     bool IsStopping() const noexcept {
-        const ServerState s = state_.load(std::memory_order_acquire);
+        const auto s = state_.load(std::memory_order_acquire);
         return s == ServerState::kStopping || s == ServerState::kStopped;
     }
 
@@ -109,8 +83,6 @@ private:
     std::vector<Route> routes_;
     std::atomic<SocketHandle> listen_fd_{kInvalidSocket};
     std::atomic<ServerState> state_{ServerState::kIdle};
-
-    // Async-signal-safe shutdown wakeup channel (POSIX pipe2 / Windows loopback socketpair).
     std::atomic<SocketHandle> wake_read_fd_{kInvalidSocket};
     std::atomic<SocketHandle> wake_write_fd_{kInvalidSocket};
 
