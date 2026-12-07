@@ -6,7 +6,6 @@
 #include <iostream>
 #include <memory>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -42,9 +41,8 @@ int main() {
             return lrdb::HttpResponse{400, "text/plain; charset=utf-8", "key cannot be empty\n"};
         }
 
-        std::vector<uint8_t> value(put_req.value.begin(), put_req.value.end());
         try {
-            store->Put(std::move(put_req.key), std::move(value));
+            store->Put(std::string_view(put_req.key), std::string_view(put_req.value));
         } catch (const std::exception& e) {
             return lrdb::HttpResponse{500, "text/plain; charset=utf-8", std::string(e.what()) + "\n"};
         }
@@ -57,13 +55,12 @@ int main() {
             return lrdb::HttpResponse{400, "text/plain; charset=utf-8", "missing key parameter\n"};
         }
 
-        auto value = store->Get(*key);
+        auto value = store->GetString(*key);
         if (!value.has_value()) {
             return lrdb::HttpResponse{404, "text/plain; charset=utf-8", "key not found\n"};
         }
 
-        std::string body(value->begin(), value->end());
-        return lrdb::HttpResponse{200, "text/plain", std::move(body)};
+        return lrdb::HttpResponse{200, "text/plain", std::move(*value)};
     });
 
     try {

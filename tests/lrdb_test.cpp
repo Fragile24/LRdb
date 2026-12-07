@@ -128,6 +128,23 @@ void TestEncodingAndCrc32() {
     uint32_t inc = Crc32Update(0, reinterpret_cast<const uint8_t*>(sample.data()), 4);
     inc = Crc32Update(inc, reinterpret_cast<const uint8_t*>(sample.data() + 4), 5);
     CHECK(inc == 0xCBF43926U);
+
+    // Also verify slice-by-16 path (>16 bytes) matches incremental byte-by-byte CRC32.
+    std::string long_sample(100, '\0');
+    for (size_t i = 0; i < long_sample.size(); ++i) {
+        long_sample[i] = static_cast<char>('A' + (i % 26));
+    }
+    const uint32_t whole = Crc32IEEE(
+        reinterpret_cast<const uint8_t*>(long_sample.data()),
+        long_sample.size());
+    uint32_t by_byte = 0;
+    for (size_t i = 0; i < long_sample.size(); ++i) {
+        by_byte = Crc32Update(
+            by_byte,
+            reinterpret_cast<const uint8_t*>(long_sample.data() + i),
+            1);
+    }
+    CHECK(whole == by_byte);
 }
 
 void TestSkipList() {
@@ -259,7 +276,7 @@ void TestSSTable() {
     auto all = reader->Entries();
     CHECK(all.size() == 100);
 
-    // Concurrent reads across multiple threads verify thread-safe ReadAt.
+    // Concurrent reads across multiple threads verify thread-safe mmap reads.
     std::atomic<bool> failed{false};
     std::vector<std::thread> threads;
     for (int t = 0; t < 4; ++t) {
@@ -342,8 +359,77 @@ void TestDBPersistenceFlushAndCompaction() {
             auto got = db->Get(k);
             CHECK(got.has_value());
             CHECK(Str(*got) == expected);
+            auto got_str = db->GetString(k);
+            CHECK(got_str.has_value() && *got_str == expected);
         }
         CHECK(!db->Get("does-not-exist").has_value());
+        db->Close();
+    }
+}
+
+void TestDBConcurrentGroupCommitAndCompaction() {
+    TempDir tmp("db_concurrent");
+    const auto wal_path = tmp.path / "wal.log";
+
+    constexpr int kWriters = 4;
+    constexpr int kPerWriter = 60;
+
+    {
+        auto db = DB::Open(wal_path, 10, 512);
+        std::atomic<bool> stop_readers{false};
+        std::atomic<bool> read_error{false};
+
+        std::vector<std::thread> readers;
+        for (int r = 0; r < 4; ++r) {
+            readers.emplace_back([&, r]() {
+                int i = 0;
+                while (!stop_readers.load(std::memory_order_relaxed)) {
+                    std::string k = "w" + std::to_string((i + r) % kWriters) + "-k" +
+                                    std::to_string(i % kPerWriter);
+                    auto v = db->GetString(k);
+                    if (v.has_value() && v->rfind("val-", 0) != 0) {
+                        read_error.store(true);
+                        return;
+                    }
+                    ++i;
+                }
+            });
+        }
+
+        std::vector<std::thread> writers;
+        for (int w = 0; w < kWriters; ++w) {
+            writers.emplace_back([&, w]() {
+                for (int i = 0; i < kPerWriter; ++i) {
+                    std::string k = "w" + std::to_string(w) + "-k" + std::to_string(i);
+                    std::string v = "val-" + std::to_string(w) + "-" + std::to_string(i);
+                    db->Put(std::string_view(k), std::string_view(v));
+                }
+            });
+        }
+
+        for (auto& th : writers) {
+            th.join();
+        }
+        stop_readers.store(true, std::memory_order_relaxed);
+        for (auto& th : readers) {
+            th.join();
+        }
+        CHECK(!read_error.load());
+        db->Close();
+    }
+
+    // Reopen and verify all concurrent group-committed writes survived.
+    {
+        auto db = DB::Open(wal_path, 10, 512);
+        for (int w = 0; w < kWriters; ++w) {
+            for (int i = 0; i < kPerWriter; ++i) {
+                std::string k = "w" + std::to_string(w) + "-k" + std::to_string(i);
+                std::string expected = "val-" + std::to_string(w) + "-" + std::to_string(i);
+                auto got = db->GetString(k);
+                CHECK(got.has_value());
+                CHECK(*got == expected);
+            }
+        }
         db->Close();
     }
 }
@@ -388,7 +474,7 @@ void TestJsonAndHttpServer() {
         if (put_req.key.empty()) {
             return HttpResponse{400, "text/plain; charset=utf-8", "key cannot be empty\n"};
         }
-        store->Put(put_req.key, Bytes(put_req.value));
+        store->Put(std::string_view(put_req.key), std::string_view(put_req.value));
         return HttpResponse{200, "text/plain; charset=utf-8", "OK\n"};
     });
 
@@ -397,11 +483,11 @@ void TestJsonAndHttpServer() {
         if (!key.has_value() || key->empty()) {
             return HttpResponse{400, "text/plain; charset=utf-8", "missing key parameter\n"};
         }
-        auto val = store->Get(*key);
+        auto val = store->GetString(*key);
         if (!val.has_value()) {
             return HttpResponse{404, "text/plain; charset=utf-8", "key not found\n"};
         }
-        return HttpResponse{200, "text/plain", Str(*val)};
+        return HttpResponse{200, "text/plain", std::move(*val)};
     });
 
     const uint16_t port = server.Bind("127.0.0.1", 0);
@@ -424,6 +510,20 @@ void TestJsonAndHttpServer() {
         CHECK(get_resp.find("HTTP/1.1 200 OK") == 0);
         CHECK(get_resp.find("Content-Type: text/plain\r\n") != std::string::npos);
         CHECK(get_resp.find("\r\n\r\nfrom c++") != std::string::npos);
+
+        // HTTP/1.1 Keep-Alive: two pipelined requests on a single TCP connection.
+        {
+            const std::string ka_req1 =
+                "GET /get?key=hello+world HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+            const std::string ka_req2 =
+                "GET /get?key=hello+world HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            std::string ka_resp = SendRawHttp(port, ka_req1 + ka_req2);
+            const size_t first = ka_resp.find("HTTP/1.1 200 OK");
+            const size_t second = ka_resp.find("HTTP/1.1 200 OK", first + 1);
+            CHECK(first == 0);
+            CHECK(second != std::string::npos);
+            CHECK(ka_resp.find("Connection: keep-alive") != std::string::npos);
+        }
 
         // GET missing key -> 404
         std::string missing_resp = SendRawHttp(
@@ -471,6 +571,7 @@ int main() {
         TestWAL();
         TestSSTable();
         TestDBPersistenceFlushAndCompaction();
+        TestDBConcurrentGroupCommitAndCompaction();
         TestJsonAndHttpServer();
     } catch (const std::exception& e) {
         std::cerr << "TEST FAILED: " << e.what() << '\n';
