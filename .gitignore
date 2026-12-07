@@ -1,3 +1,4 @@
+build/
 wal.log
 *.sst
 *.sst.tmp

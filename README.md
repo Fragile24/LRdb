@@ -1,12 +1,20 @@
 # LRdb
 
-A small log-structured key-value store in Go: skip-list memtable, WAL, SSTables,
+A small log-structured key-value store in C++20: skip-list memtable, WAL, SSTables,
 background flush, and compaction.
 
-## Run
+## Build & Run
 
 ```sh
-go run ./cmd/lrdb
+cmake -B build
+cmake --build build
+./build/lrdb
+```
+
+## Test
+
+```sh
+ctest --test-dir build --output-on-failure
 ```
 
 ## API
