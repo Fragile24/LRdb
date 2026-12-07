@@ -20,10 +20,11 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -33,8 +34,11 @@ namespace {
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 64 * 1024 * 1024;
+constexpr int kIdleTimeoutMs = 30 * 1000;
 
 #ifdef _WIN32
+using NativeSocket = uintptr_t;
+
 struct WinsockLifetime {
     WinsockLifetime() {
         WSADATA wsa{};
@@ -50,11 +54,16 @@ void EnsureSocketsInitialized() {
     (void)instance;
 }
 
-void CloseSocketHandle(uintptr_t fd) noexcept {
+void CloseSocketHandle(NativeSocket fd) noexcept {
     ::closesocket(static_cast<SOCKET>(fd));
 }
 
-void ConfigureClientSocket(uintptr_t fd, bool set_timeout) noexcept {
+void SetNonBlocking(NativeSocket fd, bool non_blocking) noexcept {
+    u_long mode = non_blocking ? 1UL : 0UL;
+    ::ioctlsocket(static_cast<SOCKET>(fd), FIONBIO, &mode);
+}
+
+void ConfigureClientSocket(NativeSocket fd) noexcept {
     int nodelay = 1;
     ::setsockopt(
         static_cast<SOCKET>(fd),
@@ -62,36 +71,85 @@ void ConfigureClientSocket(uintptr_t fd, bool set_timeout) noexcept {
         TCP_NODELAY,
         reinterpret_cast<const char*>(&nodelay),
         sizeof(nodelay));
-    if (set_timeout) {
-        DWORD timeout_ms = 100;
-        ::setsockopt(
-            static_cast<SOCKET>(fd),
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            reinterpret_cast<const char*>(&timeout_ms),
-            sizeof(timeout_ms));
-    }
+    SetNonBlocking(fd, false);
 }
 #else
+using NativeSocket = int;
+
 void EnsureSocketsInitialized() {
     std::signal(SIGPIPE, SIG_IGN);
 }
 
-void CloseSocketHandle(int fd) noexcept {
+void CloseSocketHandle(NativeSocket fd) noexcept {
     ::close(fd);
 }
 
-void ConfigureClientSocket(int fd, bool set_timeout) noexcept {
-    int nodelay = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    if (set_timeout) {
-        timeval tv{};
-        tv.tv_sec = 0;
-        tv.tv_usec = 100000;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+void SetNonBlocking(NativeSocket fd, bool non_blocking) noexcept {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        ::fcntl(fd, F_SETFL, non_blocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK));
     }
 }
+
+void ConfigureClientSocket(NativeSocket fd) noexcept {
+    int nodelay = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    SetNonBlocking(fd, false);
+}
 #endif
+
+enum class PollResult { kReady, kWakeup, kTimeout, kError };
+
+PollResult PollReadable(NativeSocket fd, NativeSocket wake_fd, int timeout_ms) noexcept {
+#ifdef _WIN32
+    WSAPOLLFD pfds[2]{};
+    pfds[0].fd = static_cast<SOCKET>(fd);
+    pfds[0].events = POLLRDNORM;
+    pfds[1].fd = static_cast<SOCKET>(wake_fd);
+    pfds[1].events = POLLRDNORM;
+
+    const int rc = ::WSAPoll(pfds, 2, timeout_ms);
+    if (rc == 0) {
+        return PollResult::kTimeout;
+    }
+    if (rc < 0) {
+        return PollResult::kError;
+    }
+    if (pfds[1].revents != 0) {
+        return PollResult::kWakeup;
+    }
+    if (pfds[0].revents != 0) {
+        return PollResult::kReady;
+    }
+    return PollResult::kError;
+#else
+    struct pollfd pfds[2]{};
+    pfds[0].fd = fd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = wake_fd;
+    pfds[1].events = POLLIN;
+
+    while (true) {
+        const int rc = ::poll(pfds, 2, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return PollResult::kError;
+        }
+        if (rc == 0) {
+            return PollResult::kTimeout;
+        }
+        if (pfds[1].revents != 0) {
+            return PollResult::kWakeup;
+        }
+        if (pfds[0].revents != 0) {
+            return PollResult::kReady;
+        }
+        return PollResult::kError;
+    }
+#endif
+}
 
 inline char ToLowerChar(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
@@ -117,26 +175,6 @@ bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
-bool ContainsIgnoreCaseAscii(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty()) {
-        return true;
-    }
-    if (haystack.size() < needle.size()) {
-        return false;
-    }
-    const size_t limit = haystack.size() - needle.size();
-    for (size_t i = 0; i <= limit; ++i) {
-        size_t j = 0;
-        while (j < needle.size() && ToLowerChar(haystack[i + j]) == ToLowerChar(needle[j])) {
-            ++j;
-        }
-        if (j == needle.size()) {
-            return true;
-        }
-    }
-    return false;
-}
-
 std::string_view TrimAscii(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
         sv.remove_prefix(1);
@@ -145,6 +183,25 @@ std::string_view TrimAscii(std::string_view sv) noexcept {
         sv.remove_suffix(1);
     }
     return sv;
+}
+
+// Matches a comma-separated RFC 9110 header token list (case-insensitive).
+bool HasHeaderTokenIgnoreCase(std::string_view header_val, std::string_view token) noexcept {
+    size_t pos = 0;
+    while (pos <= header_val.size()) {
+        const size_t comma = header_val.find(',', pos);
+        const std::string_view part = (comma == std::string_view::npos)
+                                          ? header_val.substr(pos)
+                                          : header_val.substr(pos, comma - pos);
+        if (EqualsIgnoreCaseAscii(TrimAscii(part), token)) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return false;
 }
 
 inline int HexDigitValue(char c) noexcept {
@@ -289,7 +346,6 @@ private:
         return value;
     }
 
-    // Zero-copy fast path for unescaped JSON strings; falls back to copying into scratch.
     std::string_view ParseStringViewOrCopy(std::string& scratch) {
         Expect('"');
         const size_t start = pos_;
@@ -528,18 +584,12 @@ const char* StatusReason(int status) noexcept {
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
         default: return "Error";
     }
 }
 
-bool SendAll(
-#ifdef _WIN32
-    uintptr_t fd,
-#else
-    int fd,
-#endif
-    const char* data,
-    size_t len) noexcept {
+bool SendAll(NativeSocket fd, const char* data, size_t len) noexcept {
     size_t sent_total = 0;
     while (sent_total < len) {
 #ifdef _WIN32
@@ -571,59 +621,45 @@ bool SendAll(
     return true;
 }
 
-enum class RecvStatus { kOk, kTimeout, kClosed };
-
-RecvStatus RecvSome(
-#ifdef _WIN32
-    uintptr_t fd,
-#else
-    int fd,
-#endif
+bool RecvWithPoll(
+    NativeSocket fd,
+    NativeSocket wake_fd,
     char* buf,
     size_t len,
     size_t& bytes_read) noexcept {
+    const PollResult pr = PollReadable(fd, wake_fd, kIdleTimeoutMs);
+    if (pr != PollResult::kReady) {
+        bytes_read = 0;
+        return false;
+    }
 #ifdef _WIN32
     const int chunk = static_cast<int>(
         std::min<size_t>(len, static_cast<size_t>(std::numeric_limits<int>::max())));
     const int n = ::recv(static_cast<SOCKET>(fd), buf, chunk, 0);
     if (n > 0) {
         bytes_read = static_cast<size_t>(n);
-        return RecvStatus::kOk;
-    }
-    if (n < 0 && WSAGetLastError() == WSAETIMEDOUT) {
-        bytes_read = 0;
-        return RecvStatus::kTimeout;
+        return true;
     }
     bytes_read = 0;
-    return RecvStatus::kClosed;
+    return false;
 #else
     while (true) {
         const ssize_t n = ::recv(fd, buf, len, 0);
         if (n > 0) {
             bytes_read = static_cast<size_t>(n);
-            return RecvStatus::kOk;
+            return true;
         }
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                bytes_read = 0;
-                return RecvStatus::kTimeout;
-            }
+        if (n < 0 && errno == EINTR) {
+            continue;
         }
         bytes_read = 0;
-        return RecvStatus::kClosed;
+        return false;
     }
 #endif
 }
 
 bool SendResponse(
-#ifdef _WIN32
-    uintptr_t fd,
-#else
-    int fd,
-#endif
+    NativeSocket fd,
     const HttpResponse& resp,
     bool keep_alive,
     std::string& out_buf) noexcept {
@@ -649,88 +685,139 @@ bool SendResponse(
     return SendAll(fd, out_buf.data(), out_buf.size());
 }
 
+// Explicit Finite State Machine for HTTP/1.1 chunked transfer-encoding decoding.
+enum class ChunkedState : uint8_t {
+    kReadSizeLine,
+    kReadChunkData,
+    kReadTrailers,
+    kDone,
+    kError,
+};
+
 bool ReadChunkedBody(
-#ifdef _WIN32
-    uintptr_t fd,
-#else
-    int fd,
-#endif
-    const std::atomic<bool>& stopping,
+    NativeSocket fd,
+    NativeSocket wake_fd,
     std::string& buffer,
     std::string& out_body) {
     out_body.clear();
     char temp[4096];
 
     auto recv_more = [&]() -> bool {
-        while (!stopping.load(std::memory_order_relaxed)) {
-            size_t n = 0;
-            const RecvStatus st = RecvSome(fd, temp, sizeof(temp), n);
-            if (st == RecvStatus::kOk) {
-                buffer.append(temp, n);
-                return true;
-            }
-            if (st == RecvStatus::kClosed) {
-                return false;
-            }
+        size_t n = 0;
+        if (!RecvWithPoll(fd, wake_fd, temp, sizeof(temp), n)) {
+            return false;
         }
-        return false;
-    };
-
-    auto ensure_bytes = [&](size_t needed) -> bool {
-        while (buffer.size() < needed) {
-            if (!recv_more()) {
-                return false;
-            }
-        }
+        buffer.append(temp, n);
         return true;
     };
 
-    while (true) {
-        size_t crlf = buffer.find("\r\n");
-        while (crlf == std::string::npos) {
-            if (buffer.size() > 1024) {
-                return false;
-            }
-            if (!recv_more()) {
-                return false;
-            }
-            crlf = buffer.find("\r\n");
-        }
+    ChunkedState state = ChunkedState::kReadSizeLine;
+    size_t chunk_size = 0;
+    size_t trailer_bytes = 0;
 
-        std::string_view size_line(buffer.data(), crlf);
-        const size_t semi = size_line.find(';');
-        if (semi != std::string_view::npos) {
-            size_line = size_line.substr(0, semi);
-        }
-        size_line = TrimAscii(size_line);
+    while (state != ChunkedState::kDone && state != ChunkedState::kError) {
+        switch (state) {
+            case ChunkedState::kReadSizeLine: {
+                size_t crlf = buffer.find("\r\n");
+                while (crlf == std::string::npos) {
+                    if (buffer.size() > 1024 || !recv_more()) {
+                        state = ChunkedState::kError;
+                        break;
+                    }
+                    crlf = buffer.find("\r\n");
+                }
+                if (state == ChunkedState::kError || crlf > 1024) {
+                    state = ChunkedState::kError;
+                    break;
+                }
+                std::string_view size_line(buffer.data(), crlf);
+                const size_t semi = size_line.find(';');
+                if (semi != std::string_view::npos) {
+                    size_line = size_line.substr(0, semi);
+                }
+                size_line = TrimAscii(size_line);
 
-        size_t chunk_size = 0;
-        const auto [ptr, ec] =
-            std::from_chars(size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
-        if (ec != std::errc{} || ptr != size_line.data() + size_line.size()) {
-            return false;
-        }
-        buffer.erase(0, crlf + 2);
-
-        if (chunk_size == 0) {
-            if (buffer.size() >= 2 && buffer[0] == '\r' && buffer[1] == '\n') {
-                buffer.erase(0, 2);
+                chunk_size = 0;
+                const auto [ptr, ec] = std::from_chars(
+                    size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
+                if (ec != std::errc{} || ptr != size_line.data() + size_line.size()) {
+                    state = ChunkedState::kError;
+                    break;
+                }
+                buffer.erase(0, crlf + 2);
+                if (chunk_size == 0) {
+                    state = ChunkedState::kReadTrailers;
+                } else if (chunk_size > kMaxBodyBytes || out_body.size() > kMaxBodyBytes - chunk_size) {
+                    state = ChunkedState::kError;
+                } else {
+                    state = ChunkedState::kReadChunkData;
+                }
+                break;
             }
-            return true;
+            case ChunkedState::kReadChunkData: {
+                const size_t needed = chunk_size + 2;
+                while (buffer.size() < needed) {
+                    if (!recv_more()) {
+                        state = ChunkedState::kError;
+                        break;
+                    }
+                }
+                if (state == ChunkedState::kError) {
+                    break;
+                }
+                if (buffer[chunk_size] != '\r' || buffer[chunk_size + 1] != '\n') {
+                    state = ChunkedState::kError;
+                    break;
+                }
+                out_body.append(buffer.data(), chunk_size);
+                buffer.erase(0, needed);
+                state = ChunkedState::kReadSizeLine;
+                break;
+            }
+            case ChunkedState::kReadTrailers: {
+                size_t line_end = buffer.find("\r\n");
+                while (line_end == std::string::npos) {
+                    if (trailer_bytes + buffer.size() > kMaxHeaderBytes || !recv_more()) {
+                        state = ChunkedState::kError;
+                        break;
+                    }
+                    line_end = buffer.find("\r\n");
+                }
+                if (state == ChunkedState::kError) {
+                    break;
+                }
+                if (line_end == 0) {
+                    buffer.erase(0, 2);
+                    state = ChunkedState::kDone;
+                    break;
+                }
+                trailer_bytes += line_end + 2;
+                if (trailer_bytes > kMaxHeaderBytes) {
+                    state = ChunkedState::kError;
+                    break;
+                }
+                buffer.erase(0, line_end + 2);
+                break;
+            }
+            case ChunkedState::kDone:
+            case ChunkedState::kError:
+                break;
         }
-        if (chunk_size > kMaxBodyBytes || out_body.size() > kMaxBodyBytes - chunk_size) {
-            return false;
-        }
-        if (!ensure_bytes(chunk_size + 2)) {
-            return false;
-        }
-        if (buffer[chunk_size] != '\r' || buffer[chunk_size + 1] != '\n') {
-            return false;
-        }
-        out_body.append(buffer.data(), chunk_size);
-        buffer.erase(0, chunk_size + 2);
     }
+    return state == ChunkedState::kDone;
 }
+
+// Explicit Finite State Machine for HTTP/1.1 connection handling.
+enum class ConnState : uint8_t {
+    kReadHeaders,
+    kParseHeaders,
+    kSendContinue,
+    kReadFixedBody,
+    kReadChunkedBody,
+    kDispatch,
+    kWriteResponse,
+    kClose,
+};
 
 }  // namespace
 
@@ -795,12 +882,123 @@ std::optional<std::string> HttpRequest::QueryParam(std::string_view name) const 
     return std::nullopt;
 }
 
+void HttpServer::InitWakeChannel() {
+    if (wake_read_fd_.load(std::memory_order_acquire) != kInvalidSocket) {
+        return;
+    }
+#ifdef _WIN32
+    SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) {
+        throw std::runtime_error("wake socket() failed");
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(listener, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listener, 1) != 0) {
+        ::closesocket(listener);
+        throw std::runtime_error("wake bind/listen failed");
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::closesocket(listener);
+        throw std::runtime_error("wake getsockname failed");
+    }
+    SOCKET writer = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (writer == INVALID_SOCKET ||
+        ::connect(writer, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (writer != INVALID_SOCKET) {
+            ::closesocket(writer);
+        }
+        ::closesocket(listener);
+        throw std::runtime_error("wake connect failed");
+    }
+    SOCKET reader = ::accept(listener, nullptr, nullptr);
+    ::closesocket(listener);
+    if (reader == INVALID_SOCKET) {
+        ::closesocket(writer);
+        throw std::runtime_error("wake accept failed");
+    }
+    int nodelay = 1;
+    ::setsockopt(writer, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    SetNonBlocking(static_cast<SocketHandle>(reader), true);
+    SetNonBlocking(static_cast<SocketHandle>(writer), true);
+    wake_read_fd_.store(static_cast<SocketHandle>(reader), std::memory_order_release);
+    wake_write_fd_.store(static_cast<SocketHandle>(writer), std::memory_order_release);
+#else
+    int fds[2] = {-1, -1};
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    if (::pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) {
+        throw std::runtime_error("pipe2() failed");
+    }
+#else
+    if (::pipe(fds) != 0) {
+        throw std::runtime_error("pipe() failed");
+    }
+    for (int fd : fds) {
+        SetNonBlocking(fd, true);
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+#endif
+    wake_read_fd_.store(fds[0], std::memory_order_release);
+    wake_write_fd_.store(fds[1], std::memory_order_release);
+#endif
+}
+
+void HttpServer::DrainWakeChannel() noexcept {
+    const SocketHandle rfd = wake_read_fd_.load(std::memory_order_acquire);
+    if (rfd == kInvalidSocket) {
+        return;
+    }
+    char drain[64];
+#ifdef _WIN32
+    while (::recv(static_cast<SOCKET>(rfd), drain, sizeof(drain), 0) > 0) {
+    }
+#else
+    while (::read(rfd, drain, sizeof(drain)) > 0) {
+    }
+#endif
+}
+
+void HttpServer::SignalWakeChannel() noexcept {
+    const SocketHandle wfd = wake_write_fd_.load(std::memory_order_acquire);
+    if (wfd == kInvalidSocket) {
+        return;
+    }
+    const char byte = 1;
+#ifdef _WIN32
+    (void)::send(static_cast<SOCKET>(wfd), &byte, 1, 0);
+#else
+    // POSIX write() on a non-blocking pipe2 fd is async-signal-safe.
+    const ssize_t ignored = ::write(wfd, &byte, 1);
+    (void)ignored;
+#endif
+}
+
+void HttpServer::CloseWakeChannel() noexcept {
+    const SocketHandle wfd = wake_write_fd_.exchange(kInvalidSocket, std::memory_order_acq_rel);
+    if (wfd != kInvalidSocket) {
+        CloseSocketHandle(wfd);
+    }
+    const SocketHandle rfd = wake_read_fd_.exchange(kInvalidSocket, std::memory_order_acq_rel);
+    if (rfd != kInvalidSocket) {
+        CloseSocketHandle(rfd);
+    }
+}
+
 HttpServer::HttpServer() {
     EnsureSocketsInitialized();
+    InitWakeChannel();
 }
 
 HttpServer::~HttpServer() noexcept {
     Stop();
+    const SocketHandle lfd = listen_fd_.exchange(kInvalidSocket, std::memory_order_acq_rel);
+    if (lfd != kInvalidSocket) {
+        CloseSocketHandle(lfd);
+    }
+    CloseWakeChannel();
 }
 
 void HttpServer::Handle(std::string method, std::string path, Handler handler) {
@@ -808,6 +1006,9 @@ void HttpServer::Handle(std::string method, std::string path, Handler handler) {
 }
 
 uint16_t HttpServer::Bind(const std::string& host, uint16_t port) {
+    InitWakeChannel();
+    DrainWakeChannel();
+
     const SocketHandle fd =
 #ifdef _WIN32
         static_cast<SocketHandle>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -819,6 +1020,7 @@ uint16_t HttpServer::Bind(const std::string& host, uint16_t port) {
     if (fd < 0) {
         throw std::runtime_error("socket() failed");
     }
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
 
     int reuse = 1;
@@ -880,17 +1082,45 @@ uint16_t HttpServer::Bind(const std::string& host, uint16_t port) {
         throw std::runtime_error("getsockname() failed");
     }
 
-    stopping_.store(false);
-    listen_fd_.store(fd);
+    SetNonBlocking(fd, true);
+    const SocketHandle prev_fd = listen_fd_.exchange(fd, std::memory_order_acq_rel);
+    if (prev_fd != kInvalidSocket) {
+        CloseSocketHandle(prev_fd);
+    }
+
+    // Lock-free atomic state transition: kIdle/kStopped/kBound -> kBound.
+    ServerState expected = state_.load(std::memory_order_acquire);
+    while (expected == ServerState::kIdle ||
+           expected == ServerState::kStopped ||
+           expected == ServerState::kBound) {
+        if (state_.compare_exchange_weak(
+                expected, ServerState::kBound, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
     return ntohs(bound.sin_port);
 }
 
 void HttpServer::Serve() {
-    if (listen_fd_.load() == kInvalidSocket) {
-        if (stopping_.load()) {
+    ServerState expected = ServerState::kBound;
+    if (!state_.compare_exchange_strong(
+            expected, ServerState::kServing, std::memory_order_acq_rel)) {
+        if (expected == ServerState::kStopping || expected == ServerState::kStopped) {
+            const SocketHandle lfd = listen_fd_.exchange(kInvalidSocket, std::memory_order_acq_rel);
+            if (lfd != kInvalidSocket) {
+                CloseSocketHandle(lfd);
+            }
+            state_.store(ServerState::kStopped, std::memory_order_release);
             return;
         }
         throw std::runtime_error("HttpServer::Serve called before Bind()");
+    }
+
+    const SocketHandle lfd = listen_fd_.load(std::memory_order_acquire);
+    const SocketHandle wake_rfd = wake_read_fd_.load(std::memory_order_acquire);
+    if (lfd == kInvalidSocket || wake_rfd == kInvalidSocket) {
+        state_.store(ServerState::kStopped, std::memory_order_release);
+        throw std::runtime_error("HttpServer::Serve missing listen or wakeup descriptor");
     }
 
     {
@@ -905,40 +1135,73 @@ void HttpServer::Serve() {
         workers_.emplace_back([this]() { WorkerLoop(); });
     }
 
-    while (!stopping_.load()) {
-        const SocketHandle lfd = listen_fd_.load();
-        if (lfd == kInvalidSocket) {
+    while (state_.load(std::memory_order_acquire) == ServerState::kServing) {
+        const PollResult pr = PollReadable(lfd, wake_rfd, -1);
+        if (pr == PollResult::kWakeup || pr == PollResult::kError) {
             break;
         }
-        sockaddr_in client_addr{};
-        socklen_t client_len = sizeof(client_addr);
-        const SocketHandle cfd =
+        if (pr != PollResult::kReady) {
+            continue;
+        }
+
+        // Drain all ready incoming connections on the non-blocking listening socket.
+        while (state_.load(std::memory_order_acquire) == ServerState::kServing) {
+            sockaddr_in client_addr{};
+            socklen_t client_len = sizeof(client_addr);
 #ifdef _WIN32
-            static_cast<SocketHandle>(::accept(
+            const SocketHandle cfd = static_cast<SocketHandle>(::accept(
                 static_cast<SOCKET>(lfd),
                 reinterpret_cast<sockaddr*>(&client_addr),
                 &client_len));
-        if (cfd == static_cast<SocketHandle>(INVALID_SOCKET)) {
-            if (stopping_.load()) {
+            if (cfd == static_cast<SocketHandle>(INVALID_SOCKET)) {
                 break;
             }
-            continue;
-        }
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+            const SocketHandle cfd = ::accept4(
+                lfd,
+                reinterpret_cast<sockaddr*>(&client_addr),
+                &client_len,
+                SOCK_CLOEXEC);
+            if (cfd < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
 #else
-            ::accept(lfd, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
-        if (cfd < 0) {
-            if (stopping_.load() || errno == EBADF || errno == EINVAL) {
+            const SocketHandle cfd = ::accept(
+                lfd,
+                reinterpret_cast<sockaddr*>(&client_addr),
+                &client_len);
+            if (cfd < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
                 break;
             }
-            continue;
-        }
+            ::fcntl(cfd, F_SETFD, FD_CLOEXEC);
 #endif
-        ConfigureClientSocket(cfd, true);
-        {
-            std::lock_guard<std::mutex> lock(queue_mu_);
-            client_queue_.push(cfd);
+            ConfigureClientSocket(cfd);
+            bool enqueued = false;
+            {
+                std::lock_guard<std::mutex> lock(queue_mu_);
+                if (client_queue_.size() < kMaxPendingClients) {
+                    client_queue_.push(cfd);
+                    enqueued = true;
+                }
+            }
+            if (enqueued) {
+                queue_cv_.notify_one();
+            } else {
+                std::string busy_buf;
+                SendResponse(
+                    cfd,
+                    HttpResponse{503, "text/plain; charset=utf-8", "server busy\n"},
+                    false,
+                    busy_buf);
+                CloseSocketHandle(cfd);
+            }
         }
-        queue_cv_.notify_one();
     }
 
     {
@@ -952,19 +1215,24 @@ void HttpServer::Serve() {
         }
     }
     workers_.clear();
+
+    const SocketHandle close_lfd = listen_fd_.exchange(kInvalidSocket, std::memory_order_acq_rel);
+    if (close_lfd != kInvalidSocket) {
+        CloseSocketHandle(close_lfd);
+    }
+    state_.store(ServerState::kStopped, std::memory_order_release);
 }
 
-void HttpServer::Stop() {
-    stopping_.store(true);
-    const SocketHandle fd = listen_fd_.exchange(kInvalidSocket);
-    if (fd != kInvalidSocket) {
-#ifdef _WIN32
-        ::shutdown(static_cast<SOCKET>(fd), SD_BOTH);
-#else
-        ::shutdown(fd, SHUT_RDWR);
-#endif
-        CloseSocketHandle(fd);
+void HttpServer::Stop() noexcept {
+    // Lock-free atomic state transition (async-signal-safe).
+    ServerState expected = state_.load(std::memory_order_acquire);
+    while (expected != ServerState::kStopping && expected != ServerState::kStopped) {
+        if (state_.compare_exchange_weak(
+                expected, ServerState::kStopping, std::memory_order_acq_rel)) {
+            break;
+        }
     }
+    SignalWakeChannel();
 }
 
 void HttpServer::WorkerLoop() {
@@ -989,175 +1257,239 @@ void HttpServer::HandleClient(SocketHandle client_fd) {
         ~SocketGuard() { CloseSocketHandle(fd); }
     } guard{client_fd};
 
+    const SocketHandle wake_rfd = wake_read_fd_.load(std::memory_order_acquire);
+
     std::string raw;
     raw.reserve(4096);
     std::string resp_buf;
     resp_buf.reserve(4096);
     HttpRequest req;
+    HttpResponse resp;
     char buf[8192];
 
-    // Up to 30 seconds idle timeout on keep-alive connections (300 * 100ms).
-    constexpr int kMaxIdleTimeouts = 300;
+    ConnState state = ConnState::kReadHeaders;
+    size_t header_end = std::string::npos;
+    size_t body_start = 0;
+    bool has_content_length = false;
+    size_t content_length = 0;
+    bool invalid_content_length = false;
+    bool is_chunked = false;
+    bool expect_continue = false;
+    bool keep_alive = false;
 
-    while (!stopping_.load(std::memory_order_relaxed)) {
-        size_t header_end = raw.find("\r\n\r\n");
-        int idle_timeouts = 0;
-
-        while (header_end == std::string::npos) {
-            if (stopping_.load(std::memory_order_relaxed)) {
-                return;
-            }
-            size_t n = 0;
-            const RecvStatus st = RecvSome(client_fd, buf, sizeof(buf), n);
-            if (st == RecvStatus::kClosed) {
-                return;
-            }
-            if (st == RecvStatus::kTimeout) {
-                if (++idle_timeouts >= kMaxIdleTimeouts) {
-                    return;
-                }
-                continue;
-            }
-            idle_timeouts = 0;
-            const size_t prev_size = raw.size();
-            raw.append(buf, n);
-            const size_t search_from = prev_size >= 3 ? prev_size - 3 : 0;
-            header_end = raw.find("\r\n\r\n", search_from);
-            if (header_end == std::string::npos && raw.size() > kMaxHeaderBytes) {
-                SendResponse(
-                    client_fd,
-                    HttpResponse{400, "text/plain; charset=utf-8", "request headers too large\n"},
-                    false,
-                    resp_buf);
-                return;
-            }
+    while (state != ConnState::kClose) {
+        if (IsStopping() && state != ConnState::kWriteResponse) {
+            state = ConnState::kClose;
+            break;
         }
 
-        const std::string_view header_block(raw.data(), header_end);
-        const size_t first_crlf = header_block.find("\r\n");
-        const std::string_view req_line =
-            (first_crlf == std::string_view::npos) ? header_block : header_block.substr(0, first_crlf);
-
-        const size_t sp1 = req_line.find(' ');
-        const size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos : req_line.find(' ', sp1 + 1);
-        if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
-            SendResponse(
-                client_fd,
-                HttpResponse{400, "text/plain; charset=utf-8", "malformed request line\n"},
-                false,
-                resp_buf);
-            return;
-        }
-
-        req.method.assign(req_line.data(), sp1);
-        const std::string_view target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
-        const size_t qmark = target.find('?');
-        if (qmark == std::string_view::npos) {
-            req.path.assign(target.data(), target.size());
-            req.query.clear();
-        } else {
-            req.path.assign(target.data(), qmark);
-            req.query.assign(target.data() + qmark + 1, target.size() - qmark - 1);
-        }
-        req.headers.clear();
-        req.body.clear();
-
-        bool has_content_length = false;
-        size_t content_length = 0;
-        bool invalid_content_length = false;
-        bool is_chunked = false;
-        bool expect_continue = false;
-        bool keep_alive = false;
-
-        if (first_crlf != std::string_view::npos) {
-            size_t pos = first_crlf + 2;
-            while (pos < header_block.size()) {
-                const size_t next = header_block.find("\r\n", pos);
-                const std::string_view line = (next == std::string_view::npos)
-                                                  ? header_block.substr(pos)
-                                                  : header_block.substr(pos, next - pos);
-                const size_t colon = line.find(':');
-                if (colon != std::string_view::npos) {
-                    const std::string_view raw_k = TrimAscii(line.substr(0, colon));
-                    const std::string_view raw_v = TrimAscii(line.substr(colon + 1));
-
-                    if (EqualsIgnoreCaseAscii(raw_k, "content-length")) {
-                        has_content_length = true;
-                        const auto [ptr, ec] =
-                            std::from_chars(raw_v.data(), raw_v.data() + raw_v.size(), content_length);
-                        if (ec != std::errc{} || ptr != raw_v.data() + raw_v.size()) {
-                            invalid_content_length = true;
-                        }
-                    } else if (EqualsIgnoreCaseAscii(raw_k, "connection")) {
-                        if (ContainsIgnoreCaseAscii(raw_v, "keep-alive") &&
-                            !ContainsIgnoreCaseAscii(raw_v, "close")) {
-                            keep_alive = true;
-                        } else if (ContainsIgnoreCaseAscii(raw_v, "close")) {
-                            keep_alive = false;
-                        }
-                    } else if (EqualsIgnoreCaseAscii(raw_k, "transfer-encoding")) {
-                        if (ContainsIgnoreCaseAscii(raw_v, "chunked")) {
-                            is_chunked = true;
-                        }
-                    } else if (EqualsIgnoreCaseAscii(raw_k, "expect")) {
-                        if (EqualsIgnoreCaseAscii(raw_v, "100-continue")) {
-                            expect_continue = true;
-                        }
+        switch (state) {
+            case ConnState::kReadHeaders: {
+                header_end = raw.find("\r\n\r\n");
+                while (header_end == std::string::npos) {
+                    if (IsStopping()) {
+                        state = ConnState::kClose;
+                        break;
                     }
-                    req.headers.emplace(ToLowerAscii(raw_k), std::string(raw_v));
+                    size_t n = 0;
+                    if (!RecvWithPoll(client_fd, wake_rfd, buf, sizeof(buf), n)) {
+                        state = ConnState::kClose;
+                        break;
+                    }
+                    const size_t prev_size = raw.size();
+                    raw.append(buf, n);
+                    const size_t search_from = prev_size >= 3 ? prev_size - 3 : 0;
+                    header_end = raw.find("\r\n\r\n", search_from);
+                    if (header_end == std::string::npos && raw.size() > kMaxHeaderBytes) {
+                        resp = HttpResponse{
+                            400, "text/plain; charset=utf-8", "request headers too large\n"};
+                        keep_alive = false;
+                        state = ConnState::kWriteResponse;
+                        break;
+                    }
                 }
-                if (next == std::string_view::npos) {
+                if (state != ConnState::kReadHeaders) {
                     break;
                 }
-                pos = next + 2;
-            }
-        }
-
-        if (expect_continue) {
-            constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
-            if (!SendAll(client_fd, kContinue.data(), kContinue.size())) {
-                return;
-            }
-        }
-
-        const size_t body_start = header_end + 4;
-        if (is_chunked) {
-            raw.erase(0, body_start);
-            if (!ReadChunkedBody(client_fd, stopping_, raw, req.body)) {
-                SendResponse(
-                    client_fd,
-                    HttpResponse{400, "text/plain; charset=utf-8", "invalid chunked body\n"},
-                    false,
-                    resp_buf);
-                return;
-            }
-        } else if (has_content_length) {
-            if (invalid_content_length) {
-                SendResponse(
-                    client_fd,
-                    HttpResponse{400, "text/plain; charset=utf-8", "invalid Content-Length\n"},
-                    false,
-                    resp_buf);
-                return;
-            }
-            if (content_length > kMaxBodyBytes) {
-                SendResponse(
-                    client_fd,
-                    HttpResponse{413, "text/plain; charset=utf-8", "payload too large\n"},
-                    false,
-                    resp_buf);
-                return;
-            }
-            const size_t available = raw.size() - body_start;
-            if (available >= content_length) {
-                req.body.assign(raw.data() + body_start, content_length);
-                const size_t consumed = body_start + content_length;
-                if (consumed == raw.size()) {
-                    raw.clear();
-                } else {
-                    raw.erase(0, consumed);
+                if (header_end > kMaxHeaderBytes) {
+                    resp = HttpResponse{
+                        400, "text/plain; charset=utf-8", "request headers too large\n"};
+                    keep_alive = false;
+                    state = ConnState::kWriteResponse;
+                    break;
                 }
-            } else {
+                state = ConnState::kParseHeaders;
+                break;
+            }
+
+            case ConnState::kParseHeaders: {
+                const std::string_view header_block(raw.data(), header_end);
+                const size_t first_crlf = header_block.find("\r\n");
+                const std::string_view req_line =
+                    (first_crlf == std::string_view::npos)
+                        ? header_block
+                        : header_block.substr(0, first_crlf);
+
+                const size_t sp1 = req_line.find(' ');
+                const size_t sp2 =
+                    (sp1 == std::string_view::npos) ? std::string_view::npos : req_line.find(' ', sp1 + 1);
+                if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
+                    resp = HttpResponse{400, "text/plain; charset=utf-8", "malformed request line\n"};
+                    keep_alive = false;
+                    state = ConnState::kWriteResponse;
+                    break;
+                }
+
+                req.method.assign(req_line.data(), sp1);
+                const std::string_view target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+                const size_t qmark = target.find('?');
+                if (qmark == std::string_view::npos) {
+                    req.path.assign(target.data(), target.size());
+                    req.query.clear();
+                } else {
+                    req.path.assign(target.data(), qmark);
+                    req.query.assign(target.data() + qmark + 1, target.size() - qmark - 1);
+                }
+                req.headers.clear();
+                req.body.clear();
+
+                has_content_length = false;
+                content_length = 0;
+                invalid_content_length = false;
+                is_chunked = false;
+                expect_continue = false;
+                keep_alive = false;
+
+                if (first_crlf != std::string_view::npos) {
+                    size_t pos = first_crlf + 2;
+                    while (pos < header_block.size()) {
+                        const size_t next = header_block.find("\r\n", pos);
+                        const std::string_view line =
+                            (next == std::string_view::npos)
+                                ? header_block.substr(pos)
+                                : header_block.substr(pos, next - pos);
+                        const size_t colon = line.find(':');
+                        if (colon != std::string_view::npos) {
+                            const std::string_view raw_k = TrimAscii(line.substr(0, colon));
+                            const std::string_view raw_v = TrimAscii(line.substr(colon + 1));
+
+                            if (EqualsIgnoreCaseAscii(raw_k, "content-length")) {
+                                size_t parsed_len = 0;
+                                const auto [ptr, ec] = std::from_chars(
+                                    raw_v.data(), raw_v.data() + raw_v.size(), parsed_len);
+                                if (ec != std::errc{} || ptr != raw_v.data() + raw_v.size()) {
+                                    invalid_content_length = true;
+                                } else if (has_content_length && parsed_len != content_length) {
+                                    invalid_content_length = true;
+                                } else {
+                                    content_length = parsed_len;
+                                }
+                                has_content_length = true;
+                            } else if (EqualsIgnoreCaseAscii(raw_k, "connection")) {
+                                if (HasHeaderTokenIgnoreCase(raw_v, "close")) {
+                                    keep_alive = false;
+                                } else if (HasHeaderTokenIgnoreCase(raw_v, "keep-alive")) {
+                                    keep_alive = true;
+                                }
+                            } else if (EqualsIgnoreCaseAscii(raw_k, "transfer-encoding")) {
+                                if (HasHeaderTokenIgnoreCase(raw_v, "chunked")) {
+                                    is_chunked = true;
+                                }
+                            } else if (EqualsIgnoreCaseAscii(raw_k, "expect")) {
+                                if (EqualsIgnoreCaseAscii(raw_v, "100-continue")) {
+                                    expect_continue = true;
+                                }
+                            }
+                            req.headers.emplace(ToLowerAscii(raw_k), std::string(raw_v));
+                        }
+                        if (next == std::string_view::npos) {
+                            break;
+                        }
+                        pos = next + 2;
+                    }
+                }
+
+                body_start = header_end + 4;
+                if (!is_chunked && has_content_length) {
+                    if (invalid_content_length) {
+                        resp = HttpResponse{
+                            400, "text/plain; charset=utf-8", "invalid Content-Length\n"};
+                        keep_alive = false;
+                        state = ConnState::kWriteResponse;
+                        break;
+                    }
+                    if (content_length > kMaxBodyBytes) {
+                        resp = HttpResponse{413, "text/plain; charset=utf-8", "payload too large\n"};
+                        keep_alive = false;
+                        state = ConnState::kWriteResponse;
+                        break;
+                    }
+                }
+
+                if (expect_continue) {
+                    state = ConnState::kSendContinue;
+                } else if (is_chunked) {
+                    state = ConnState::kReadChunkedBody;
+                } else if (has_content_length) {
+                    state = ConnState::kReadFixedBody;
+                } else {
+                    if (body_start == raw.size()) {
+                        raw.clear();
+                    } else {
+                        raw.erase(0, body_start);
+                    }
+                    state = ConnState::kDispatch;
+                }
+                break;
+            }
+
+            case ConnState::kSendContinue: {
+                constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
+                if (!SendAll(client_fd, kContinue.data(), kContinue.size())) {
+                    state = ConnState::kClose;
+                    break;
+                }
+                if (is_chunked) {
+                    state = ConnState::kReadChunkedBody;
+                } else if (has_content_length) {
+                    state = ConnState::kReadFixedBody;
+                } else {
+                    if (body_start == raw.size()) {
+                        raw.clear();
+                    } else {
+                        raw.erase(0, body_start);
+                    }
+                    state = ConnState::kDispatch;
+                }
+                break;
+            }
+
+            case ConnState::kReadChunkedBody: {
+                raw.erase(0, body_start);
+                if (!ReadChunkedBody(client_fd, wake_rfd, raw, req.body)) {
+                    resp = HttpResponse{400, "text/plain; charset=utf-8", "invalid chunked body\n"};
+                    keep_alive = false;
+                    state = ConnState::kWriteResponse;
+                    break;
+                }
+                state = ConnState::kDispatch;
+                break;
+            }
+
+            case ConnState::kReadFixedBody: {
+                const size_t available = raw.size() - body_start;
+                if (available >= content_length) {
+                    req.body.assign(raw.data() + body_start, content_length);
+                    const size_t consumed = body_start + content_length;
+                    if (consumed == raw.size()) {
+                        raw.clear();
+                    } else {
+                        raw.erase(0, consumed);
+                    }
+                    state = ConnState::kDispatch;
+                    break;
+                }
+
                 req.body.resize(content_length);
                 if (available > 0) {
                     std::memcpy(req.body.data(), raw.data() + body_start, available);
@@ -1165,40 +1497,48 @@ void HttpServer::HandleClient(SocketHandle client_fd) {
                 raw.clear();
                 size_t got = available;
                 while (got < content_length) {
-                    if (stopping_.load(std::memory_order_relaxed)) {
-                        return;
+                    if (IsStopping()) {
+                        state = ConnState::kClose;
+                        break;
                     }
                     size_t n = 0;
-                    const RecvStatus st =
-                        RecvSome(client_fd, req.body.data() + got, content_length - got, n);
-                    if (st == RecvStatus::kClosed) {
-                        return;
-                    }
-                    if (st == RecvStatus::kTimeout) {
-                        continue;
+                    if (!RecvWithPoll(
+                            client_fd, wake_rfd, req.body.data() + got, content_length - got, n)) {
+                        state = ConnState::kClose;
+                        break;
                     }
                     got += n;
                 }
+                if (state == ConnState::kReadFixedBody) {
+                    state = ConnState::kDispatch;
+                }
+                break;
             }
-        } else {
-            if (body_start == raw.size()) {
-                raw.clear();
-            } else {
-                raw.erase(0, body_start);
-            }
-        }
 
-        HttpResponse resp;
-        try {
-            resp = Dispatch(req);
-        } catch (const std::exception& e) {
-            resp = HttpResponse{500, "text/plain; charset=utf-8", std::string(e.what()) + "\n"};
-        }
-        if (!SendResponse(client_fd, resp, keep_alive, resp_buf)) {
-            return;
-        }
-        if (!keep_alive) {
-            return;
+            case ConnState::kDispatch: {
+                try {
+                    resp = Dispatch(req);
+                } catch (const std::exception& e) {
+                    resp = HttpResponse{
+                        500, "text/plain; charset=utf-8", std::string(e.what()) + "\n"};
+                }
+                state = ConnState::kWriteResponse;
+                break;
+            }
+
+            case ConnState::kWriteResponse: {
+                if (!SendResponse(client_fd, resp, keep_alive, resp_buf) ||
+                    !keep_alive ||
+                    IsStopping()) {
+                    state = ConnState::kClose;
+                } else {
+                    state = ConnState::kReadHeaders;
+                }
+                break;
+            }
+
+            case ConnState::kClose:
+                break;
         }
     }
 }

@@ -1,19 +1,34 @@
 #include "db.hpp"
 #include "http_server.hpp"
 
+#include <atomic>
 #include <csignal>
 #include <cstdint>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace {
 
-lrdb::HttpServer* g_server = nullptr;
+std::atomic<lrdb::HttpServer*> g_server{nullptr};
+std::atomic<int> g_signal_active{0};
 
 void HandleSignal(int) {
-    if (g_server != nullptr) {
-        g_server->Stop();
+    g_signal_active.fetch_add(1, std::memory_order_seq_cst);
+    lrdb::HttpServer* srv = g_server.load(std::memory_order_seq_cst);
+    if (srv != nullptr) {
+        srv->Stop();
+    }
+    g_signal_active.fetch_sub(1, std::memory_order_release);
+}
+
+void DetachSignalHandler() noexcept {
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+    g_server.store(nullptr, std::memory_order_seq_cst);
+    while (g_signal_active.load(std::memory_order_seq_cst) > 0) {
+        std::this_thread::yield();
     }
 }
 
@@ -67,15 +82,15 @@ int main() {
         constexpr uint16_t kPort = 8080;
         server.Bind("0.0.0.0", kPort);
 
-        g_server = &server;
+        g_server.store(&server, std::memory_order_seq_cst);
         std::signal(SIGINT, HandleSignal);
         std::signal(SIGTERM, HandleSignal);
 
         std::cout << "LRdb serving HTTP API on :" << kPort << std::endl;
         server.Serve();
-        g_server = nullptr;
+        DetachSignalHandler();
     } catch (const std::exception& e) {
-        g_server = nullptr;
+        DetachSignalHandler();
         std::cerr << "server error: " << e.what() << '\n';
         store->Close();
         return 1;

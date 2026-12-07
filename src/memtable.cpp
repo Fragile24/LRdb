@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace lrdb {
@@ -12,17 +14,24 @@ uint8_t* SkipList::Arena::Alloc(size_t bytes, size_t align) {
     if (bytes == 0) {
         return nullptr;
     }
+    if (align == 0 || (align & (align - 1)) != 0) {
+        throw std::invalid_argument("arena alignment must be a power of two");
+    }
+
     const uintptr_t addr = reinterpret_cast<uintptr_t>(cur_);
     const size_t misalign = addr & (align - 1);
     const size_t pad = misalign == 0 ? 0 : (align - misalign);
-    if (bytes + pad <= remaining_) {
+    if (pad <= remaining_ && bytes <= remaining_ - pad) {
         uint8_t* result = cur_ + pad;
         cur_ += bytes + pad;
         remaining_ -= bytes + pad;
         return result;
     }
 
-    if (bytes > kChunkSize / 2) {
+    if (bytes > kChunkSize / 2 || align > kChunkSize / 2) {
+        if (bytes > std::numeric_limits<size_t>::max() - align) {
+            throw std::bad_alloc();
+        }
         auto chunk = std::make_unique<uint8_t[]>(bytes + align);
         uint8_t* raw = chunk.get();
         const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
@@ -113,6 +122,13 @@ void SkipList::Put(
     const uint8_t* value,
     size_t value_len,
     bool deleted) {
+    if (key.size() > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("memtable key size exceeds limit");
+    }
+    if (value_len > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("memtable value size exceeds limit");
+    }
+
     if ((count_ + 1) * 10 >= hash_table_.size() * 7) {
         Rehash(hash_table_.size() * 2);
     }
@@ -129,7 +145,6 @@ void SkipList::Put(
         }
         if (slot.tag == tag && NodeKeyEquals(slot.node, key, prefix)) {
             Node* existing = slot.node;
-            size_ += static_cast<int64_t>(value_len) - static_cast<int64_t>(existing->val_len);
             if (value_len > 0) {
                 if (value_len <= existing->val_cap && existing->val_ptr != nullptr) {
                     std::memcpy(existing->val_ptr, value, value_len);
@@ -140,6 +155,7 @@ void SkipList::Put(
                     existing->val_cap = static_cast<uint32_t>(value_len);
                 }
             }
+            size_ += static_cast<int64_t>(value_len) - static_cast<int64_t>(existing->val_len);
             existing->val_len = static_cast<uint32_t>(value_len);
             existing->deleted = deleted;
             return;
@@ -167,7 +183,12 @@ void SkipList::Put(
     }
 
     const size_t forward_bytes = static_cast<size_t>(new_level) * sizeof(Node*);
-    const size_t total_bytes = sizeof(Node) + forward_bytes + key.size() + value_len;
+    const size_t header_bytes = sizeof(Node) + forward_bytes;
+    if (key.size() > std::numeric_limits<size_t>::max() - header_bytes ||
+        value_len > std::numeric_limits<size_t>::max() - header_bytes - key.size()) {
+        throw std::bad_alloc();
+    }
+    const size_t total_bytes = header_bytes + key.size() + value_len;
     uint8_t* mem = arena_.Alloc(total_bytes, alignof(Node));
     auto* new_node = new (mem) Node{};
     new_node->key_prefix = prefix;
@@ -178,7 +199,7 @@ void SkipList::Put(
     new_node->deleted = deleted;
     new_node->height = static_cast<uint8_t>(new_level);
 
-    char* key_dst = reinterpret_cast<char*>(mem + sizeof(Node) + forward_bytes);
+    char* key_dst = reinterpret_cast<char*>(mem + header_bytes);
     if (!key.empty()) {
         std::memcpy(key_dst, key.data(), key.size());
     }
@@ -201,7 +222,7 @@ void SkipList::Put(
 
     hash_table_[slot_idx] = HashSlot{tag, new_node};
     ++count_;
-    size_ += static_cast<int64_t>(key.size() + value_len);
+    size_ += static_cast<int64_t>(key.size()) + static_cast<int64_t>(value_len);
 }
 
 std::optional<Entry> SkipList::Get(std::string_view key) const {

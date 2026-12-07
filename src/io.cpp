@@ -59,7 +59,7 @@ uint32_t Crc32Update(uint32_t running_crc, const uint8_t* data, size_t len) noex
     uint32_t c = running_crc ^ 0xFFFFFFFFU;
     size_t i = 0;
 
-    while (i + 16 <= len) {
+    while (len - i >= 16) {
         const uint32_t w0 = detail::ReadLE32Unaligned(data + i) ^ c;
         const uint32_t w1 = detail::ReadLE32Unaligned(data + i + 4);
         const uint32_t w2 = detail::ReadLE32Unaligned(data + i + 8);
@@ -83,7 +83,7 @@ uint32_t Crc32Update(uint32_t running_crc, const uint8_t* data, size_t len) noex
         i += 16;
     }
 
-    while (i + 8 <= len) {
+    while (len - i >= 8) {
         const uint32_t lo = detail::ReadLE32Unaligned(data + i) ^ c;
         const uint32_t hi = detail::ReadLE32Unaligned(data + i + 4);
         c = kCrc32Tables[7][lo & 0xFFU] ^
@@ -237,6 +237,9 @@ void File::WriteAll(const uint8_t* data, size_t len) {
                 continue;
             }
             throw std::runtime_error(FormatErrno("write file", errno));
+        }
+        if (n == 0) {
+            throw std::runtime_error("write file: zero bytes written");
         }
         written_total += static_cast<size_t>(n);
 #endif
@@ -422,6 +425,12 @@ MappedFile MappedFile::OpenReadOnly(const std::filesystem::path& path) {
         mf.file_handle_ = INVALID_HANDLE_VALUE;
         throw std::runtime_error(FormatLastError("mmap size " + path.string()));
     }
+    if (size.QuadPart < 0 ||
+        static_cast<uint64_t>(size.QuadPart) > std::numeric_limits<size_t>::max()) {
+        CloseHandle(mf.file_handle_);
+        mf.file_handle_ = INVALID_HANDLE_VALUE;
+        throw std::runtime_error("mmap file size exceeds address space: " + path.string());
+    }
     mf.size_ = static_cast<size_t>(size.QuadPart);
     mf.is_open_ = true;
     if (mf.size_ > 0) {
@@ -460,6 +469,12 @@ MappedFile MappedFile::OpenReadOnly(const std::filesystem::path& path) {
         ::close(mf.fd_);
         mf.fd_ = -1;
         throw std::runtime_error(FormatErrno("mmap fstat " + path.string(), err));
+    }
+    if (st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) > std::numeric_limits<size_t>::max()) {
+        ::close(mf.fd_);
+        mf.fd_ = -1;
+        throw std::runtime_error("mmap file size exceeds address space: " + path.string());
     }
     mf.size_ = static_cast<size_t>(st.st_size);
     mf.is_open_ = true;

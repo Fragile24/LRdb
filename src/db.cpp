@@ -11,6 +11,53 @@ namespace lrdb {
 
 namespace {
 
+// RAII cleanup guard for staged .tmp files: removes the staging file on scope exit
+// unless explicitly disarmed via Commit() after atomic rename.
+class TempFileGuard {
+public:
+    explicit TempFileGuard(std::filesystem::path path) noexcept : path_(std::move(path)) {}
+    ~TempFileGuard() noexcept {
+        if (armed_) {
+            std::error_code ec;
+            std::filesystem::remove(path_, ec);
+        }
+    }
+
+    void Commit() noexcept { armed_ = false; }
+
+    TempFileGuard(const TempFileGuard&) = delete;
+    TempFileGuard& operator=(const TempFileGuard&) = delete;
+
+private:
+    std::filesystem::path path_;
+    bool armed_ = true;
+};
+
+// RAII cleanup guard ensuring an SSTableBuilder's file handle is closed before
+// any TempFileGuard removes the staged .tmp file on Windows.
+class BuilderCloseGuard {
+public:
+    explicit BuilderCloseGuard(std::unique_ptr<SSTableBuilder>& builder) noexcept
+        : builder_(builder) {}
+    ~BuilderCloseGuard() noexcept {
+        if (armed_ && builder_ != nullptr) {
+            try {
+                builder_->Close();
+            } catch (...) {
+            }
+        }
+    }
+
+    void Disarm() noexcept { armed_ = false; }
+
+    BuilderCloseGuard(const BuilderCloseGuard&) = delete;
+    BuilderCloseGuard& operator=(const BuilderCloseGuard&) = delete;
+
+private:
+    std::unique_ptr<SSTableBuilder>& builder_;
+    bool armed_ = true;
+};
+
 std::string FormatSSTableName(uint64_t id) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%05llu.sst", static_cast<unsigned long long>(id));
@@ -77,6 +124,12 @@ std::unique_ptr<DB> DB::Open(
     auto mem = std::make_shared<SkipList>(max_level);
 
     const auto old_wal_path = MakeOldWalPath(wal_path);
+    std::error_code ec;
+    const bool old_wal_exists = std::filesystem::exists(old_wal_path, ec);
+    if (ec) {
+        throw std::runtime_error("stat WAL " + old_wal_path.string() + ": " + ec.message());
+    }
+
     auto replay_fn = [&mem](std::string_view key, const uint8_t* val, size_t val_len, bool deleted) {
         mem->Put(key, val, val_len, deleted);
     };
@@ -89,7 +142,22 @@ std::unique_ptr<DB> DB::Open(
     }
 
     auto [sstables, next_id] = LoadSSTables(dir);
-    auto wal = WAL::Open(wal_path);
+
+    std::unique_ptr<WAL> wal;
+    if (old_wal_exists) {
+        if (mem->Count() > 0) {
+            const auto sst_path = dir / FormatSSTableName(next_id++);
+            sstables.push_back(WriteMemtableAtomically(sst_path, *mem));
+            mem = std::make_shared<SkipList>(max_level);
+        }
+        std::filesystem::remove(old_wal_path, ec);
+        if (ec) {
+            throw std::runtime_error("remove old WAL " + old_wal_path.string() + ": " + ec.message());
+        }
+        wal = WAL::OpenTruncate(wal_path);
+    } else {
+        wal = WAL::Open(wal_path);
+    }
 
     return std::unique_ptr<DB>(new DB(
         std::move(mem),
@@ -104,7 +172,13 @@ std::unique_ptr<DB> DB::Open(
 
 std::pair<DB::SSTableList, uint64_t> DB::LoadSSTables(
     const std::filesystem::path& dir) {
-    std::vector<std::filesystem::path> sst_paths;
+    struct SSTableFile {
+        std::filesystem::path path;
+        std::string filename;
+        uint64_t id = 0;
+        bool has_id = false;
+    };
+    std::vector<SSTableFile> sst_files;
     std::error_code ec;
 
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -119,23 +193,32 @@ std::pair<DB::SSTableList, uint64_t> DB::LoadSSTables(
             continue;
         }
         if (EndsWith(name, ".sst")) {
-            sst_paths.push_back(path);
+            SSTableFile sf;
+            sf.path = path;
+            sf.filename = name;
+            sf.has_id = ParseSSTableID(name, sf.id);
+            sst_files.push_back(std::move(sf));
         }
     }
 
-    std::sort(sst_paths.begin(), sst_paths.end(), [](const auto& a, const auto& b) {
-        return a.string() < b.string();
+    std::sort(sst_files.begin(), sst_files.end(), [](const SSTableFile& a, const SSTableFile& b) {
+        if (a.has_id != b.has_id) {
+            return a.has_id > b.has_id;
+        }
+        if (a.has_id && a.id != b.id) {
+            return a.id < b.id;
+        }
+        return a.filename < b.filename;
     });
 
     SSTableList readers;
-    readers.reserve(sst_paths.size());
+    readers.reserve(sst_files.size());
     uint64_t next_id = 0;
-    for (const auto& path : sst_paths) {
-        uint64_t id = 0;
-        if (ParseSSTableID(path.filename().string(), id) && id >= next_id) {
-            next_id = id + 1;
+    for (const auto& sf : sst_files) {
+        if (sf.has_id && sf.id >= next_id) {
+            next_id = sf.id + 1;
         }
-        readers.push_back(SSTableReader::Open(path));
+        readers.push_back(SSTableReader::Open(sf.path));
     }
     return {std::move(readers), next_id};
 }
@@ -153,8 +236,12 @@ void DB::PutInternal(
     const uint8_t* value,
     size_t value_len,
     bool deleted) {
+    WAL::ValidateRecordSize(key.size(), value_len);
+
     WriteRequest req{key, value, value_len, deleted, false, nullptr};
-    std::vector<WriteRequest*> batch;
+    constexpr size_t kMaxBatchSize = 1024;
+    WriteRequest* batch[kMaxBatchSize];
+    size_t batch_size = 0;
 
     {
         std::unique_lock<std::mutex> lock(gc_mu_);
@@ -177,8 +264,6 @@ void DB::PutInternal(
 
         gc_leader_active_ = true;
 
-        // Avoid 1-vs-(N-1) group-commit ping-pong under concurrent writers:
-        // briefly wait up to 150us for recently active concurrent peers to enqueue.
         if (gc_last_batch_size_ > 1 && gc_queue_.size() < gc_last_batch_size_) {
             gc_leader_coalescing_ = true;
             gc_cv_.wait_for(lock, std::chrono::microseconds(150), [&]() {
@@ -187,12 +272,10 @@ void DB::PutInternal(
             gc_leader_coalescing_ = false;
         }
 
-        constexpr size_t kMaxBatchSize = 1024;
-        const size_t n = std::min(gc_queue_.size(), kMaxBatchSize);
-        gc_last_batch_size_ = n;
-        batch.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            batch.push_back(gc_queue_.front());
+        batch_size = std::min(gc_queue_.size(), kMaxBatchSize);
+        gc_last_batch_size_ = batch_size;
+        for (size_t i = 0; i < batch_size; ++i) {
+            batch[i] = gc_queue_.front();
             gc_queue_.pop_front();
         }
     }
@@ -201,18 +284,24 @@ void DB::PutInternal(
     std::exception_ptr batch_error;
 
     try {
+        if (wal_ == nullptr || !wal_->IsOpen()) {
+            wal_ = WAL::Open(wal_path_);
+        }
+
         // 1. Serialize entire batch and perform a SINGLE durable WAL write + fsync
-        //    WITHOUT holding rw_lock_ (readers continue at full multi-core speed!).
+        //    WITHOUT holding rw_lock_ (readers continue concurrently under shared_lock).
         wal_batch_buf_.clear();
-        for (const WriteRequest* w : batch) {
+        for (size_t i = 0; i < batch_size; ++i) {
+            const WriteRequest* w = batch[i];
             WAL::EncodeRecord(wal_batch_buf_, w->key, w->value, w->value_len, w->deleted);
         }
         wal_->WriteRaw(wal_batch_buf_.data(), wal_batch_buf_.size(), true);
 
-        // 2. Apply batch to in-memory SkipList under brief WriteGuard.
+        // 2. Apply batch to in-memory SkipList under brief unique_lock<shared_mutex>.
         {
-            StripedRWLock::WriteGuard lock(rw_lock_);
-            for (const WriteRequest* w : batch) {
+            std::unique_lock<std::shared_mutex> lock(rw_lock_);
+            for (size_t i = 0; i < batch_size; ++i) {
+                const WriteRequest* w = batch[i];
                 memtable_->Put(w->key, w->value, w->value_len, w->deleted);
             }
             if (memtable_->Size() >= memtable_size_limit_ && immutable_ == nullptr) {
@@ -221,9 +310,13 @@ void DB::PutInternal(
                 trigger_flush = true;
             }
         }
+    } catch (...) {
+        batch_error = std::current_exception();
+    }
 
-        // 3. Rotate WAL outside rw_lock_ (only active gc_leader touches wal_).
-        if (trigger_flush) {
+    // 3. Best-effort WAL rotation outside rw_lock_ (only active gc_leader touches wal_).
+    if (trigger_flush && !batch_error) {
+        try {
             std::error_code ec;
             if (!std::filesystem::exists(wal_old_path_, ec) && !ec) {
                 wal_->Close();
@@ -234,17 +327,17 @@ void DB::PutInternal(
                     has_rotated_wal_ = true;
                 }
             }
+        } catch (const std::exception& e) {
+            std::cerr << "WAL rotation failed: " << e.what() << '\n';
         }
-    } catch (...) {
-        batch_error = std::current_exception();
     }
 
     // 4. Complete all requests in the batch and wake next group-commit leader.
     {
         std::lock_guard<std::mutex> lock(gc_mu_);
-        for (WriteRequest* w : batch) {
-            w->error = batch_error;
-            w->done = true;
+        for (size_t i = 0; i < batch_size; ++i) {
+            batch[i]->error = batch_error;
+            batch[i]->done = true;
         }
         gc_leader_active_ = false;
     }
@@ -269,7 +362,7 @@ std::optional<std::vector<uint8_t>> DB::Get(std::string_view key) const {
     std::vector<uint8_t> out;
     bool deleted = false;
 
-    StripedRWLock::ReadGuard lock(rw_lock_);
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
     if (closed_) {
         return std::nullopt;
     }
@@ -289,18 +382,12 @@ std::optional<std::vector<uint8_t>> DB::Get(std::string_view key) const {
         return out;
     }
 
-    // Safe to call GetValueLocked: StripedRWLock::ReadGuard prevents CompactSSTables/Close
-    // from closing any reader in sstables_ while we hold the guard.
     for (size_t i = sstables_.size(); i > 0; --i) {
-        try {
-            if (sstables_[i - 1]->GetValueLocked(key, hash, prefix, out, deleted)) {
-                if (deleted) {
-                    return std::nullopt;
-                }
-                return out;
+        if (sstables_[i - 1]->GetValueLocked(key, hash, prefix, out, deleted)) {
+            if (deleted) {
+                return std::nullopt;
             }
-        } catch (...) {
-            continue;
+            return out;
         }
     }
     return std::nullopt;
@@ -312,7 +399,7 @@ std::optional<std::string> DB::GetString(std::string_view key) const {
     std::string out;
     bool deleted = false;
 
-    StripedRWLock::ReadGuard lock(rw_lock_);
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
     if (closed_) {
         return std::nullopt;
     }
@@ -333,15 +420,11 @@ std::optional<std::string> DB::GetString(std::string_view key) const {
     }
 
     for (size_t i = sstables_.size(); i > 0; --i) {
-        try {
-            if (sstables_[i - 1]->GetStringLocked(key, hash, prefix, out, deleted)) {
-                if (deleted) {
-                    return std::nullopt;
-                }
-                return out;
+        if (sstables_[i - 1]->GetStringLocked(key, hash, prefix, out, deleted)) {
+            if (deleted) {
+                return std::nullopt;
             }
-        } catch (...) {
-            continue;
+            return out;
         }
     }
     return std::nullopt;
@@ -372,7 +455,7 @@ void DB::Flush() {
     std::filesystem::path sst_path;
     bool remove_old_wal = false;
     {
-        StripedRWLock::WriteGuard lock(rw_lock_);
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
         if (immutable_ == nullptr) {
             return;
         }
@@ -387,18 +470,24 @@ void DB::Flush() {
     auto reader = WriteMemtableAtomically(sst_path, *mem);
 
     {
-        StripedRWLock::WriteGuard lock(rw_lock_);
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
         sstables_.push_back(std::move(reader));
-        if (immutable_ == mem) {
-            immutable_.reset();
-        }
     }
 
     if (remove_old_wal) {
         std::error_code ec;
         std::filesystem::remove(wal_old_path_, ec);
-        std::lock_guard<std::mutex> bg_lock(bg_mu_);
-        has_rotated_wal_ = false;
+        if (!ec) {
+            std::lock_guard<std::mutex> bg_lock(bg_mu_);
+            has_rotated_wal_ = false;
+        }
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
+        if (immutable_ == mem) {
+            immutable_.reset();
+        }
     }
 
     MaybeCompact();
@@ -408,7 +497,7 @@ void DB::MaybeCompact() {
     SSTableList readers;
     std::filesystem::path sst_path;
     {
-        StripedRWLock::WriteGuard lock(rw_lock_);
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
         if (sstables_.size() < kCompactionThreshold || compacting_) {
             return;
         }
@@ -420,7 +509,7 @@ void DB::MaybeCompact() {
     struct CompactionGuard {
         DB* db;
         ~CompactionGuard() {
-            StripedRWLock::WriteGuard lock(db->rw_lock_);
+            std::unique_lock<std::shared_mutex> lock(db->rw_lock_);
             db->compacting_ = false;
         }
     } guard{this};
@@ -434,22 +523,27 @@ void DB::CompactSSTables(
     std::filesystem::path tmp_path = sst_path;
     tmp_path += ".tmp";
 
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
+    {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+    }
 
     std::shared_ptr<SSTableReader> new_reader;
     size_t written_entries = 0;
 
     {
-        std::vector<SSTableReader::Cursor> cursors;
-        cursors.reserve(readers.size());
-        for (const auto& reader : readers) {
-            cursors.push_back(reader->NewCursor());
-        }
+        TempFileGuard tmp_guard(tmp_path);
 
-        std::unique_ptr<SSTableBuilder> builder;
-        bool finished = false;
-        try {
+        {
+            std::vector<SSTableReader::Cursor> cursors;
+            cursors.reserve(readers.size());
+            for (const auto& reader : readers) {
+                cursors.push_back(reader->NewCursor());
+            }
+
+            std::unique_ptr<SSTableBuilder> builder;
+            BuilderCloseGuard builder_guard(builder);
+
             while (true) {
                 size_t best_idx = cursors.size();
                 std::string_view min_key;
@@ -495,28 +589,19 @@ void DB::CompactSSTables(
 
             if (builder) {
                 builder->Finish();
-                finished = true;
+                builder_guard.Disarm();
             }
-        } catch (...) {
-            if (builder && !finished) {
-                try {
-                    builder->Close();
-                } catch (...) {
-                }
-            }
-            std::filesystem::remove(tmp_path, rm_ec);
-            throw;
         }
-    }
 
-    if (written_entries > 0) {
-        try {
+        if (written_entries > 0) {
             std::filesystem::rename(tmp_path, sst_path);
+            tmp_guard.Commit();
+
+            TempFileGuard sst_guard(sst_path);
             new_reader = SSTableReader::Open(sst_path);
-        } catch (...) {
-            std::filesystem::remove(tmp_path, rm_ec);
-            std::filesystem::remove(sst_path, rm_ec);
-            throw;
+            sst_guard.Commit();
+        } else {
+            tmp_guard.Commit();
         }
     }
 
@@ -527,7 +612,7 @@ void DB::CompactSSTables(
     }
 
     {
-        StripedRWLock::WriteGuard lock(rw_lock_);
+        std::unique_lock<std::shared_mutex> lock(rw_lock_);
         SSTableList next_tables;
         next_tables.reserve(sstables_.size());
         if (new_reader != nullptr) {
@@ -550,10 +635,16 @@ void DB::CompactSSTables(
                 first_error = e.what();
             }
         }
+    }
+
+    for (const auto& reader : readers) {
         std::error_code ec;
         std::filesystem::remove(reader->Path(), ec);
-        if (ec && first_error.empty()) {
-            first_error = ec.message();
+        if (ec) {
+            if (first_error.empty()) {
+                first_error = ec.message();
+            }
+            break;
         }
     }
     if (!first_error.empty()) {
@@ -567,38 +658,41 @@ std::shared_ptr<SSTableReader> DB::WriteMemtableAtomically(
     std::filesystem::path tmp_path = sst_path;
     tmp_path += ".tmp";
 
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
+    {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+    }
 
-    auto builder = SSTableBuilder::Open(tmp_path, kDefaultSSTableBlockSize);
-    bool finished = false;
-    try {
+    TempFileGuard tmp_guard(tmp_path);
+    {
+        auto builder = SSTableBuilder::Open(tmp_path, kDefaultSSTableBlockSize);
+        BuilderCloseGuard builder_guard(builder);
         mem.ForEach([&builder](std::string_view key, const uint8_t* val, size_t val_len, bool deleted) {
             builder->AppendEntry(key, val, val_len, deleted);
         });
         builder->Finish();
-        finished = true;
-    } catch (...) {
-        if (!finished) {
-            try {
-                builder->Close();
-            } catch (...) {
-            }
-        }
-        std::filesystem::remove(tmp_path, ec);
-        throw;
+        builder_guard.Disarm();
     }
 
-    try {
-        std::filesystem::rename(tmp_path, sst_path);
-    } catch (...) {
-        std::filesystem::remove(tmp_path, ec);
-        throw;
-    }
-    return SSTableReader::Open(sst_path);
+    std::filesystem::rename(tmp_path, sst_path);
+    tmp_guard.Commit();
+
+    TempFileGuard sst_guard(sst_path);
+    auto reader = SSTableReader::Open(sst_path);
+    sst_guard.Commit();
+    return reader;
 }
 
 void DB::Close() {
+    std::lock_guard<std::mutex> close_lock(close_mu_);
+
+    {
+        std::unique_lock<std::mutex> lock(gc_mu_);
+        gc_closed_ = true;
+        gc_cv_.notify_all();
+        gc_cv_.wait(lock, [this]() { return !gc_leader_active_ && gc_queue_.empty(); });
+    }
+
     {
         std::lock_guard<std::mutex> bg_lock(bg_mu_);
         stop_bg_ = true;
@@ -609,14 +703,7 @@ void DB::Close() {
         bg_worker_.join();
     }
 
-    {
-        std::unique_lock<std::mutex> lock(gc_mu_);
-        gc_closed_ = true;
-        gc_cv_.notify_all();
-        gc_cv_.wait(lock, [this]() { return !gc_leader_active_ && gc_queue_.empty(); });
-    }
-
-    StripedRWLock::WriteGuard lock(rw_lock_);
+    std::unique_lock<std::shared_mutex> lock(rw_lock_);
     if (closed_) {
         return;
     }

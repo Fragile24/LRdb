@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,7 +59,11 @@ private:
 
 class SSTableReader : public std::enable_shared_from_this<SSTableReader> {
 public:
-    static std::shared_ptr<SSTableReader> Open(const std::filesystem::path& file_path);
+    enum class ReadMode { kMmap, kPread };
+
+    static std::shared_ptr<SSTableReader> Open(
+        const std::filesystem::path& file_path,
+        ReadMode mode = ReadMode::kMmap);
     ~SSTableReader() noexcept;
 
     std::optional<Entry> Get(std::string_view key) const;
@@ -78,7 +83,7 @@ public:
         bool& deleted) const;
 
     // Fast paths when caller externally guarantees Close() cannot run concurrently
-    // (e.g. DB::Get holding StripedRWLock::ReadGuard).
+    // (e.g. DB::Get holding std::shared_lock<std::shared_mutex>).
     bool GetValueLocked(
         std::string_view key,
         uint64_t hash,
@@ -125,6 +130,7 @@ public:
         bool guard_held_ = false;
         size_t block_idx_ = 0;
         const uint8_t* block_ptr_ = nullptr;
+        std::vector<uint8_t> pread_block_;
         size_t cursor_ = 0;
         size_t data_end_ = 0;
         bool valid_ = false;
@@ -142,8 +148,8 @@ private:
     struct FlatIndexEntry {
         uint64_t key_prefix = 0;
         uint64_t offset = 0;
-        uint32_t size = 0;
-        uint32_t key_off = 0;
+        uint64_t size = 0;
+        size_t key_off = 0;
         uint32_t key_len = 0;
     };
 
@@ -169,12 +175,17 @@ private:
         bool deleted = false;
     };
 
-    SSTableReader(MappedFile mmap, std::filesystem::path file_path) noexcept
-        : mmap_(std::move(mmap)), file_path_(std::move(file_path)) {}
+    SSTableReader(File file, MappedFile mmap, std::filesystem::path file_path) noexcept
+        : file_(std::move(file)), mmap_(std::move(mmap)), file_path_(std::move(file_path)) {}
 
     void LoadMetadata();
     bool BloomMayContain(uint64_t hash) const noexcept;
-    bool LookupRaw(std::string_view key, uint64_t hash, uint64_t key_prefix, RawEntry& out) const;
+    bool LookupRaw(
+        std::string_view key,
+        uint64_t hash,
+        uint64_t key_prefix,
+        RawEntry& out,
+        std::vector<uint8_t>& scratch_block) const;
     bool SearchBlockV2(
         const uint8_t* blk,
         size_t blk_size,
@@ -202,6 +213,7 @@ private:
         return prefix;
     }
 
+    File file_;
     MappedFile mmap_;
     std::filesystem::path file_path_;
     std::vector<FlatIndexEntry> index_;
@@ -210,10 +222,12 @@ private:
     std::string max_key_;
     uint64_t min_key_prefix_ = 0;
     uint64_t max_key_prefix_ = 0;
+    std::vector<uint8_t> bloom_buf_;
     const uint8_t* bloom_data_ = nullptr;
     uint64_t bloom_num_blocks_ = 0;
     bool is_v2_ = false;
 
+    std::mutex close_mu_;
     std::atomic<bool> closing_{false};
     mutable ReaderStripe reader_stripes_[kNumReaderStripes];
 };

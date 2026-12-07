@@ -45,6 +45,14 @@ struct HttpResponse {
 
 class HttpServer {
 public:
+    enum class ServerState : uint8_t {
+        kIdle = 0,
+        kBound = 1,
+        kServing = 2,
+        kStopping = 3,
+        kStopped = 4,
+    };
+
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
     HttpServer();
@@ -59,11 +67,13 @@ public:
     // Returns the bound port number.
     uint16_t Bind(const std::string& host, uint16_t port);
 
-    // Runs the blocking accept loop until Stop() is called.
+    // Runs the poll()-driven accept loop until Stop() is called, then joins all workers.
     void Serve();
 
-    // Stops accepting new connections and waits for active workers to finish.
-    void Stop();
+    // Async-signal-safe lock-free state transition + pipe2/wakeup signal to stop Serve().
+    void Stop() noexcept;
+
+    ServerState State() const noexcept { return state_.load(std::memory_order_acquire); }
 
 private:
 #ifdef _WIN32
@@ -74,11 +84,23 @@ private:
     static constexpr SocketHandle kInvalidSocket = -1;
 #endif
 
+    static constexpr size_t kMaxPendingClients = 1024;
+
     struct Route {
         std::string method;
         std::string path;
         Handler handler;
     };
+
+    void InitWakeChannel();
+    void DrainWakeChannel() noexcept;
+    void SignalWakeChannel() noexcept;
+    void CloseWakeChannel() noexcept;
+
+    bool IsStopping() const noexcept {
+        const ServerState s = state_.load(std::memory_order_acquire);
+        return s == ServerState::kStopping || s == ServerState::kStopped;
+    }
 
     void WorkerLoop();
     void HandleClient(SocketHandle client_fd);
@@ -86,7 +108,11 @@ private:
 
     std::vector<Route> routes_;
     std::atomic<SocketHandle> listen_fd_{kInvalidSocket};
-    std::atomic<bool> stopping_{false};
+    std::atomic<ServerState> state_{ServerState::kIdle};
+
+    // Async-signal-safe shutdown wakeup channel (POSIX pipe2 / Windows loopback socketpair).
+    std::atomic<SocketHandle> wake_read_fd_{kInvalidSocket};
+    std::atomic<SocketHandle> wake_write_fd_{kInvalidSocket};
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;

@@ -15,6 +15,7 @@ namespace {
 constexpr uint64_t kSSTableV2Magic = 0x4C52444253535432ULL;  // "LRDBSST2"
 constexpr size_t kV2FooterSize = 48;
 constexpr size_t kBloomBlockBytes = 64;
+constexpr uint64_t kMaxBloomBlocks = (uint64_t{1} << 32) + 1;
 
 inline uint64_t BloomBlockIndex(uint64_t hash, uint64_t num_blocks) noexcept {
     return (static_cast<uint64_t>(static_cast<uint32_t>(hash)) * num_blocks) >> 32;
@@ -96,6 +97,23 @@ void SSTableBuilder::AppendEntry(
         throw std::runtime_error("value size exceeds limit");
     }
 
+    const uint64_t entry_size = uint64_t{8} + key.size() + value_len;
+    // V2 blocks store 32-bit restart offsets and at least an 8-byte trailer.
+    constexpr uint64_t kMaxBlockBytes = std::numeric_limits<uint32_t>::max();
+    if (entry_size > kMaxBlockBytes - 8) {
+        throw std::runtime_error("entry size exceeds sstable block limit");
+    }
+
+    if (current_block_entries_ > 0) {
+        const uint64_t next_restarts =
+            static_cast<uint64_t>(current_block_restarts_.size()) +
+            ((current_block_entries_ % kRestartInterval == 0) ? 1ULL : 0ULL);
+        const uint64_t next_trailer = (next_restarts + 1) * 4;
+        if (current_block_data_size_ + entry_size + next_trailer > kMaxBlockBytes) {
+            FinishBlock();
+        }
+    }
+
     if (!has_min_key_) {
         min_key_.assign(key.data(), key.size());
         has_min_key_ = true;
@@ -117,7 +135,6 @@ void SSTableBuilder::AppendEntry(
         encoded_value_size |= kTombstoneMask;
     }
 
-    const uint64_t entry_size = uint64_t{8} + key_size + value_len;
     uint8_t header[8];
     EncodeBE32(header, key_size);
     EncodeBE32(header + 4, encoded_value_size);
@@ -196,7 +213,9 @@ void SSTableBuilder::Finish() {
     const uint64_t bloom_offset = current_file_offset_;
     uint64_t bloom_num_blocks = 0;
     if (!key_hashes_.empty()) {
-        bloom_num_blocks = std::max<uint64_t>(1, (key_hashes_.size() * 12 + 511) / 512);
+        bloom_num_blocks = std::min<uint64_t>(
+            kMaxBloomBlocks,
+            std::max<uint64_t>(1, (key_hashes_.size() * 12 + 511) / 512));
         std::vector<uint8_t> bloom(static_cast<size_t>(bloom_num_blocks * kBloomBlockBytes), 0);
         for (uint64_t h : key_hashes_) {
             BloomInsert(bloom.data(), bloom_num_blocks, h);
@@ -256,16 +275,27 @@ SSTableReader::~SSTableReader() noexcept {
     Close();
 }
 
-std::shared_ptr<SSTableReader> SSTableReader::Open(const std::filesystem::path& file_path) {
+std::shared_ptr<SSTableReader> SSTableReader::Open(
+    const std::filesystem::path& file_path,
+    ReadMode mode) {
+    File file = File::OpenReadOnly(file_path);
+    MappedFile mmap;
+    if (mode == ReadMode::kMmap) {
+        try {
+            mmap = MappedFile::OpenReadOnly(file_path);
+        } catch (...) {
+            // Fall back to positional ReadAt (pread) if mmap is unavailable.
+        }
+    }
     auto reader = std::shared_ptr<SSTableReader>(
-        new SSTableReader(MappedFile::OpenReadOnly(file_path), file_path));
+        new SSTableReader(std::move(file), std::move(mmap), file_path));
     reader->LoadMetadata();
     return reader;
 }
 
 void SSTableReader::Close() {
-    bool expected = false;
-    if (!closing_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
+    std::lock_guard<std::mutex> lock(close_mu_);
+    if (closing_.exchange(true, std::memory_order_seq_cst)) {
         return;
     }
     while (true) {
@@ -280,12 +310,13 @@ void SSTableReader::Close() {
     }
     bloom_data_ = nullptr;
     bloom_num_blocks_ = 0;
+    bloom_buf_.clear();
     mmap_.Close();
+    file_.Close();
 }
 
 void SSTableReader::LoadMetadata() {
-    const uint8_t* const data = mmap_.Data();
-    const size_t file_size = mmap_.Size();
+    const uint64_t file_size = mmap_.IsOpen() ? static_cast<uint64_t>(mmap_.Size()) : file_.Size();
     if (file_size < 16) {
         throw std::runtime_error("sstable too small to contain footer: " + file_path_.string());
     }
@@ -293,39 +324,60 @@ void SSTableReader::LoadMetadata() {
     uint64_t index_offset = 0;
     uint64_t index_size = 0;
 
-    if (file_size >= kV2FooterSize && DecodeBE64(data + file_size - 8) == kSSTableV2Magic) {
+    // Read footer via positional pread (File::ReadAt).
+    uint8_t tail[kV2FooterSize]{};
+    const size_t tail_len = static_cast<size_t>(std::min<uint64_t>(file_size, kV2FooterSize));
+    file_.ReadAt(tail, tail_len, file_size - tail_len);
+
+    if (file_size >= kV2FooterSize && DecodeBE64(tail + kV2FooterSize - 8) == kSSTableV2Magic) {
         is_v2_ = true;
-        const uint8_t* footer = data + file_size - kV2FooterSize;
-        index_offset = DecodeBE64(footer + 0);
-        index_size = DecodeBE64(footer + 8);
-        const uint64_t bloom_offset = DecodeBE64(footer + 16);
-        const uint64_t bloom_blocks = DecodeBE64(footer + 24);
-        const uint64_t meta_offset = DecodeBE64(footer + 32);
+        index_offset = DecodeBE64(tail + 0);
+        index_size = DecodeBE64(tail + 8);
+        const uint64_t bloom_offset = DecodeBE64(tail + 16);
+        const uint64_t bloom_blocks = DecodeBE64(tail + 24);
+        const uint64_t meta_offset = DecodeBE64(tail + 32);
 
         const uint64_t payload_end = file_size - kV2FooterSize;
         if (index_offset > payload_end || index_size > payload_end - index_offset) {
             throw std::runtime_error("corrupt sstable v2 index bounds: " + file_path_.string());
         }
-        const uint64_t bloom_bytes = bloom_blocks * kBloomBlockBytes;
-        if (bloom_offset > payload_end || bloom_bytes > payload_end - bloom_offset) {
+        if (bloom_offset > payload_end ||
+            bloom_blocks > kMaxBloomBlocks ||
+            bloom_blocks > (payload_end - bloom_offset) / kBloomBlockBytes) {
             throw std::runtime_error("corrupt sstable v2 bloom bounds: " + file_path_.string());
         }
-        if (meta_offset + 4 > payload_end) {
+        if (meta_offset > payload_end || payload_end - meta_offset < 4) {
             throw std::runtime_error("corrupt sstable v2 meta bounds: " + file_path_.string());
         }
-        const uint32_t min_key_len = DecodeBE32(data + meta_offset);
-        if (min_key_len > payload_end - (meta_offset + 4)) {
+
+        uint8_t min_len_buf[4]{};
+        file_.ReadAt(min_len_buf, sizeof(min_len_buf), meta_offset);
+        const uint32_t min_key_len = DecodeBE32(min_len_buf);
+        if (min_key_len > payload_end - meta_offset - 4) {
             throw std::runtime_error("corrupt sstable v2 min_key: " + file_path_.string());
         }
-        min_key_.assign(reinterpret_cast<const char*>(data + meta_offset + 4), min_key_len);
+        min_key_.resize(min_key_len);
+        if (min_key_len > 0) {
+            file_.ReadAt(
+                reinterpret_cast<uint8_t*>(min_key_.data()),
+                min_key_len,
+                meta_offset + 4);
+        }
 
         if (bloom_blocks > 0) {
-            bloom_data_ = data + bloom_offset;
             bloom_num_blocks_ = bloom_blocks;
+            if (mmap_.IsOpen()) {
+                bloom_data_ = mmap_.Data() + bloom_offset;
+            } else {
+                const size_t bloom_bytes = static_cast<size_t>(bloom_blocks * kBloomBlockBytes);
+                bloom_buf_.resize(bloom_bytes);
+                file_.ReadAt(bloom_buf_.data(), bloom_bytes, bloom_offset);
+                bloom_data_ = bloom_buf_.data();
+            }
         }
     } else {
         is_v2_ = false;
-        const uint8_t* footer = data + file_size - 16;
+        const uint8_t* footer = tail + tail_len - 16;
         index_offset = DecodeBE64(footer);
         index_size = DecodeBE64(footer + 8);
         if (index_offset > file_size - 16 || index_size > (file_size - 16) - index_offset) {
@@ -333,9 +385,23 @@ void SSTableReader::LoadMetadata() {
         }
     }
 
-    const uint8_t* idx_ptr = data + index_offset;
-    size_t cursor = 0;
+    if (index_size > std::numeric_limits<size_t>::max()) {
+        throw std::runtime_error("sstable index size exceeds address space: " + file_path_.string());
+    }
     const size_t idx_end = static_cast<size_t>(index_size);
+    std::vector<uint8_t> idx_buf;
+    const uint8_t* idx_ptr = nullptr;
+    if (mmap_.IsOpen()) {
+        idx_ptr = mmap_.Data() + index_offset;
+    } else {
+        idx_buf.resize(idx_end);
+        if (idx_end > 0) {
+            file_.ReadAt(idx_buf.data(), idx_end, index_offset);
+        }
+        idx_ptr = idx_buf.data();
+    }
+
+    size_t cursor = 0;
     index_keys_.reserve(idx_end);
 
     while (cursor < idx_end) {
@@ -356,12 +422,12 @@ void SSTableReader::LoadMetadata() {
         const std::string_view lk(reinterpret_cast<const char*>(idx_ptr + cursor), key_size);
         cursor += key_size;
 
-        const uint32_t key_off = static_cast<uint32_t>(index_keys_.size());
+        const size_t key_off = index_keys_.size();
         index_keys_.append(lk.data(), lk.size());
         index_.push_back(FlatIndexEntry{
             KeyPrefix(lk),
             offset,
-            static_cast<uint32_t>(size),
+            size,
             key_off,
             key_size});
     }
@@ -370,10 +436,17 @@ void SSTableReader::LoadMetadata() {
         const auto& last = index_.back();
         max_key_.assign(index_keys_.data() + last.key_off, last.key_len);
         if (!is_v2_ && index_[0].size >= 8) {
-            const uint8_t* first_blk = data + index_[0].offset;
-            const uint32_t klen = DecodeBE32(first_blk);
-            if (8 + klen <= index_[0].size) {
-                min_key_.assign(reinterpret_cast<const char*>(first_blk + 8), klen);
+            uint8_t hdr[8]{};
+            file_.ReadAt(hdr, sizeof(hdr), index_[0].offset);
+            const uint32_t klen = DecodeBE32(hdr);
+            if (index_[0].size - 8 >= klen) {
+                min_key_.resize(klen);
+                if (klen > 0) {
+                    file_.ReadAt(
+                        reinterpret_cast<uint8_t*>(min_key_.data()),
+                        klen,
+                        index_[0].offset + 8);
+                }
             }
         }
         min_key_prefix_ = KeyPrefix(min_key_);
@@ -419,10 +492,10 @@ bool SSTableReader::SearchBlockV2(
         return false;
     }
     const uint32_t num_restarts = DecodeBE32(blk + blk_size - 4);
-    const size_t trailer_bytes = (static_cast<size_t>(num_restarts) + 1) * 4;
-    if (num_restarts == 0 || trailer_bytes > blk_size) {
+    if (num_restarts == 0 || static_cast<uint64_t>(num_restarts) + 1 > blk_size / 4) {
         throw std::runtime_error("corrupt sstable v2 block trailer");
     }
+    const size_t trailer_bytes = (static_cast<size_t>(num_restarts) + 1) * 4;
     const size_t data_end = blk_size - trailer_bytes;
     const uint8_t* restarts = blk + data_end;
 
@@ -430,15 +503,15 @@ bool SSTableReader::SearchBlockV2(
     uint32_t hi = num_restarts;
     while (lo < hi) {
         const uint32_t mid = lo + ((hi - lo) >> 1);
-        const uint32_t off = DecodeBE32(restarts + static_cast<size_t>(mid) * 4);
-        if (off + 8 > data_end) {
+        const uint64_t off = DecodeBE32(restarts + static_cast<size_t>(mid) * 4);
+        if (off > data_end || data_end - off < 8) {
             throw std::runtime_error("corrupt sstable restart offset");
         }
-        const uint32_t klen = DecodeBE32(blk + off);
-        if (off + 8 + klen > data_end) {
+        const uint64_t klen = DecodeBE32(blk + off);
+        if (klen > data_end - off - 8) {
             throw std::runtime_error("corrupt sstable key length");
         }
-        const std::string_view rk(reinterpret_cast<const char*>(blk + off + 8), klen);
+        const std::string_view rk(reinterpret_cast<const char*>(blk + off + 8), static_cast<size_t>(klen));
         const int cmp = rk.compare(key);
         if (cmp < 0) {
             lo = mid + 1;
@@ -448,7 +521,7 @@ bool SSTableReader::SearchBlockV2(
             const uint32_t enc_vlen = DecodeBE32(blk + off + 4);
             out.deleted = (enc_vlen & kTombstoneMask) != 0;
             out.val_len = enc_vlen & ~kTombstoneMask;
-            if (static_cast<uint64_t>(off) + 8 + klen + out.val_len > data_end) {
+            if (out.val_len > data_end - off - 8 - klen) {
                 throw std::runtime_error("truncated sstable entry payload");
             }
             out.val_ptr = blk + off + 8 + klen;
@@ -484,7 +557,7 @@ bool SSTableReader::SearchBlockV2(
         if (cmp > 0) {
             return false;
         }
-        cursor += klen + vlen;
+        cursor += static_cast<size_t>(klen) + static_cast<size_t>(vlen);
     }
     return false;
 }
@@ -518,7 +591,7 @@ bool SSTableReader::SearchBlockV1(
         if (cmp > 0) {
             return false;
         }
-        cursor += klen + vlen;
+        cursor += static_cast<size_t>(klen) + static_cast<size_t>(vlen);
     }
     return false;
 }
@@ -527,7 +600,8 @@ bool SSTableReader::LookupRaw(
     std::string_view key,
     uint64_t hash,
     uint64_t key_prefix,
-    RawEntry& out) const {
+    RawEntry& out,
+    std::vector<uint8_t>& scratch_block) const {
     if (index_.empty()) {
         return false;
     }
@@ -542,32 +616,33 @@ bool SSTableReader::LookupRaw(
     }
 
     const char* const keys_base = index_keys_.data();
-    size_t lo = 0;
-    size_t hi = index_.size();
-    while (lo < hi) {
-        const size_t mid = lo + ((hi - lo) >> 1);
-        const FlatIndexEntry& entry = index_[mid];
-        bool less = false;
-        if (entry.key_prefix != key_prefix) {
-            less = entry.key_prefix < key_prefix;
-        } else {
+    const auto it = std::lower_bound(
+        index_.begin(),
+        index_.end(),
+        key,
+        [keys_base, key_prefix](const FlatIndexEntry& entry, std::string_view target) noexcept {
+            if (entry.key_prefix != key_prefix) {
+                return entry.key_prefix < key_prefix;
+            }
             const std::string_view lk(keys_base + entry.key_off, entry.key_len);
-            less = lk < key;
-        }
-        if (less) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if (lo == index_.size()) {
+            return lk < target;
+        });
+    if (it == index_.end()) {
         return false;
     }
 
-    const FlatIndexEntry& blk_entry = index_[lo];
-    const uint8_t* blk = mmap_.Data() + blk_entry.offset;
-    return is_v2_ ? SearchBlockV2(blk, blk_entry.size, key, out)
-                  : SearchBlockV1(blk, blk_entry.size, key, out);
+    const FlatIndexEntry& blk_entry = *it;
+    const size_t blk_size = static_cast<size_t>(blk_entry.size);
+    const uint8_t* blk = nullptr;
+    if (mmap_.IsOpen()) {
+        blk = mmap_.Data() + blk_entry.offset;
+    } else {
+        scratch_block.resize(blk_size);
+        file_.ReadAt(scratch_block.data(), blk_size, blk_entry.offset);
+        blk = scratch_block.data();
+    }
+    return is_v2_ ? SearchBlockV2(blk, blk_size, key, out)
+                  : SearchBlockV1(blk, blk_size, key, out);
 }
 
 std::optional<Entry> SSTableReader::Get(std::string_view key) const {
@@ -575,8 +650,9 @@ std::optional<Entry> SSTableReader::Get(std::string_view key) const {
     if (!guard.Active()) {
         return std::nullopt;
     }
+    std::vector<uint8_t> scratch;
     RawEntry raw;
-    if (!LookupRaw(key, HashKey64(key), KeyPrefix(key), raw)) {
+    if (!LookupRaw(key, HashKey64(key), KeyPrefix(key), raw, scratch)) {
         return std::nullopt;
     }
     Entry entry;
@@ -614,8 +690,9 @@ bool SSTableReader::GetValueLocked(
     uint64_t key_prefix,
     std::vector<uint8_t>& out,
     bool& deleted) const {
+    std::vector<uint8_t> scratch;
     RawEntry raw;
-    if (!LookupRaw(key, hash, key_prefix, raw)) {
+    if (!LookupRaw(key, hash, key_prefix, raw, scratch)) {
         return false;
     }
     deleted = raw.deleted;
@@ -653,8 +730,9 @@ bool SSTableReader::GetStringLocked(
     uint64_t key_prefix,
     std::string& out,
     bool& deleted) const {
+    std::vector<uint8_t> scratch;
     RawEntry raw;
-    if (!LookupRaw(key, hash, key_prefix, raw)) {
+    if (!LookupRaw(key, hash, key_prefix, raw, scratch)) {
         return false;
     }
     deleted = raw.deleted;
@@ -694,7 +772,12 @@ SSTableReader::Cursor::Cursor(std::shared_ptr<const SSTableReader> reader)
         return;
     }
     guard_held_ = true;
-    LoadBlock(0);
+    try {
+        LoadBlock(0);
+    } catch (...) {
+        ReleaseGuard();
+        throw;
+    }
 }
 
 SSTableReader::Cursor::~Cursor() noexcept {
@@ -714,6 +797,7 @@ SSTableReader::Cursor::Cursor(Cursor&& other) noexcept
       guard_held_(std::exchange(other.guard_held_, false)),
       block_idx_(other.block_idx_),
       block_ptr_(other.block_ptr_),
+      pread_block_(std::move(other.pread_block_)),
       cursor_(other.cursor_),
       data_end_(other.data_end_),
       valid_(std::exchange(other.valid_, false)),
@@ -730,6 +814,7 @@ SSTableReader::Cursor& SSTableReader::Cursor::operator=(Cursor&& other) noexcept
         guard_held_ = std::exchange(other.guard_held_, false);
         block_idx_ = other.block_idx_;
         block_ptr_ = other.block_ptr_;
+        pread_block_ = std::move(other.pread_block_);
         cursor_ = other.cursor_;
         data_end_ = other.data_end_;
         valid_ = std::exchange(other.valid_, false);
@@ -745,18 +830,24 @@ void SSTableReader::Cursor::LoadBlock(size_t block_idx) {
     while (block_idx < reader_->index_.size()) {
         const auto& idx = reader_->index_[block_idx];
         block_idx_ = block_idx;
-        block_ptr_ = reader_->mmap_.Data() + idx.offset;
-        cursor_ = 0;
         const size_t blk_size = static_cast<size_t>(idx.size);
+        if (reader_->mmap_.IsOpen()) {
+            block_ptr_ = reader_->mmap_.Data() + idx.offset;
+        } else {
+            pread_block_.resize(blk_size);
+            reader_->file_.ReadAt(pread_block_.data(), blk_size, idx.offset);
+            block_ptr_ = pread_block_.data();
+        }
+        cursor_ = 0;
         if (reader_->is_v2_) {
             if (blk_size < 4) {
                 throw std::runtime_error("corrupt sstable v2 block");
             }
             const uint32_t num_restarts = DecodeBE32(block_ptr_ + blk_size - 4);
-            const size_t trailer_bytes = (static_cast<size_t>(num_restarts) + 1) * 4;
-            if (trailer_bytes > blk_size) {
+            if (static_cast<uint64_t>(num_restarts) + 1 > blk_size / 4) {
                 throw std::runtime_error("corrupt sstable v2 block trailer");
             }
+            const size_t trailer_bytes = (static_cast<size_t>(num_restarts) + 1) * 4;
             data_end_ = blk_size - trailer_bytes;
         } else {
             data_end_ = blk_size;
@@ -784,7 +875,7 @@ void SSTableReader::Cursor::ParseCurrent() {
     }
     key_ = std::string_view(reinterpret_cast<const char*>(block_ptr_ + cursor_), klen);
     val_ptr_ = block_ptr_ + cursor_ + klen;
-    cursor_ += klen + val_len_;
+    cursor_ += static_cast<size_t>(klen) + val_len_;
     valid_ = true;
 }
 

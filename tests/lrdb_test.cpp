@@ -276,7 +276,7 @@ void TestSSTable() {
     auto all = reader->Entries();
     CHECK(all.size() == 100);
 
-    // Concurrent reads across multiple threads verify thread-safe mmap reads.
+    // Concurrent reads across multiple threads verify thread-safe reads.
     std::atomic<bool> failed{false};
     std::vector<std::thread> threads;
     for (int t = 0; t < 4; ++t) {
@@ -331,7 +331,6 @@ void TestDBPersistenceFlushAndCompaction() {
                 std::string k = "item-" + std::to_string(i);
                 std::string v = "round-" + std::to_string(round) + "-val-" + std::to_string(i);
                 db->Put(k, Bytes(v));
-                // Give background flusher occasional breathing room so multiple SSTables flush & compact.
                 if (i % 10 == 9) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
@@ -562,6 +561,73 @@ void TestJsonAndHttpServer() {
     store->Close();
 }
 
+void TestPreadSSTableAndHttpFsm() {
+    // 1. Positional pread SSTable reader + std::lower_bound index lookup.
+    {
+        TempDir tmp("sstable_pread");
+        const auto sst_path = tmp.path / "00001.sst";
+        {
+            auto builder = SSTableBuilder::Open(sst_path, 64);
+            for (int i = 0; i < 40; ++i) {
+                char k[16];
+                std::snprintf(k, sizeof(k), "p-%03d", i);
+                builder->AppendEntry(Entry{k, Bytes("pv-" + std::to_string(i)), false});
+            }
+            builder->Finish();
+        }
+        auto reader = SSTableReader::Open(sst_path, SSTableReader::ReadMode::kPread);
+        for (int i = 0; i < 40; ++i) {
+            char k[16];
+            std::snprintf(k, sizeof(k), "p-%03d", i);
+            auto got = reader->Get(k);
+            CHECK(got.has_value() && !got->deleted && Str(got->value) == "pv-" + std::to_string(i));
+        }
+        CHECK(!reader->Get("p-999").has_value());
+        CHECK(reader->Entries().size() == 40);
+        reader->Close();
+    }
+
+    // 2. HTTP/1.1 chunked FSM with trailers + keep-alive + atomic ServerState lifecycle.
+    HttpServer server;
+    CHECK(server.State() == HttpServer::ServerState::kIdle);
+    server.Handle("POST", "/echo", [](const HttpRequest& req) -> HttpResponse {
+        return HttpResponse{200, "text/plain", req.body};
+    });
+
+    const uint16_t port = server.Bind("127.0.0.1", 0);
+    CHECK(server.State() == HttpServer::ServerState::kBound);
+    std::thread server_thread([&server]() { server.Serve(); });
+
+    try {
+        // Chunked request with trailer followed by a second request on the same keep-alive socket.
+        const std::string req1 =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+            "Connection: keep-alive\r\n\r\n"
+            "5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        const std::string req2 =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n"
+            "Connection: close\r\n\r\ndone";
+        std::string resp = SendRawHttp(port, req1 + req2);
+        CHECK(resp.find("hello world") != std::string::npos);
+        CHECK(resp.find("done") != std::string::npos);
+
+        // Conflicting duplicate Content-Length headers -> 400 Bad Request.
+        std::string bad_cl = SendRawHttp(
+            port,
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n"
+            "Content-Length: 8\r\n\r\ntest");
+        CHECK(bad_cl.find("HTTP/1.1 400 Bad Request") == 0);
+    } catch (...) {
+        server.Stop();
+        server_thread.join();
+        throw;
+    }
+
+    server.Stop();
+    server_thread.join();
+    CHECK(server.State() == HttpServer::ServerState::kStopped);
+}
+
 }  // namespace
 
 int main() {
@@ -573,6 +639,7 @@ int main() {
         TestDBPersistenceFlushAndCompaction();
         TestDBConcurrentGroupCommitAndCompaction();
         TestJsonAndHttpServer();
+        TestPreadSSTableAndHttpFsm();
     } catch (const std::exception& e) {
         std::cerr << "TEST FAILED: " << e.what() << '\n';
         return 1;

@@ -17,6 +17,9 @@ public:
     static constexpr uint64_t kMaxRecordSize = 64ULL * 1024ULL * 1024ULL;
 
     static std::unique_ptr<WAL> Open(const std::filesystem::path& path);
+    static std::unique_ptr<WAL> OpenTruncate(const std::filesystem::path& path);
+
+    static void ValidateRecordSize(size_t key_len, size_t value_len);
 
     static void EncodeRecord(
         std::vector<uint8_t>& out,
@@ -25,6 +28,7 @@ public:
         size_t value_len,
         bool deleted);
 
+    bool IsOpen() const noexcept { return file_.IsOpen(); }
     void Write(const Entry& entry);
     void WriteRaw(const uint8_t* data, size_t len, bool sync = true);
     void Close();

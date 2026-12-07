@@ -5,7 +5,6 @@
 #include "sstable.hpp"
 #include "wal.hpp"
 
-#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -14,77 +13,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 namespace lrdb {
-
-// Scalable cache-line-striped reader-writer lock: zero cross-core contention for readers.
-class StripedRWLock {
-public:
-    static constexpr size_t kNumStripes = 32;
-
-    class ReadGuard {
-    public:
-        explicit ReadGuard(const StripedRWLock& lock) noexcept : lock_(lock) {
-            const uintptr_t sp = reinterpret_cast<uintptr_t>(this);
-            stripe_ = ((sp >> 16) ^ (sp >> 22)) & (kNumStripes - 1);
-            while (true) {
-                while (lock_.writer_active_.load(std::memory_order_acquire)) {
-                    std::this_thread::yield();
-                }
-                lock_.stripes_[stripe_].readers.fetch_add(1, std::memory_order_seq_cst);
-                if (!lock_.writer_active_.load(std::memory_order_seq_cst)) {
-                    return;
-                }
-                lock_.stripes_[stripe_].readers.fetch_sub(1, std::memory_order_release);
-            }
-        }
-        ~ReadGuard() noexcept {
-            lock_.stripes_[stripe_].readers.fetch_sub(1, std::memory_order_release);
-        }
-
-        ReadGuard(const ReadGuard&) = delete;
-        ReadGuard& operator=(const ReadGuard&) = delete;
-
-    private:
-        const StripedRWLock& lock_;
-        size_t stripe_;
-    };
-
-    class WriteGuard {
-    public:
-        explicit WriteGuard(StripedRWLock& lock) : lock_(lock), wlock_(lock.writer_mu_) {
-            lock_.writer_active_.store(true, std::memory_order_seq_cst);
-            for (size_t i = 0; i < kNumStripes; ++i) {
-                while (lock_.stripes_[i].readers.load(std::memory_order_seq_cst) > 0) {
-                    std::this_thread::yield();
-                }
-            }
-        }
-        ~WriteGuard() noexcept {
-            lock_.writer_active_.store(false, std::memory_order_release);
-        }
-
-        WriteGuard(const WriteGuard&) = delete;
-        WriteGuard& operator=(const WriteGuard&) = delete;
-
-    private:
-        StripedRWLock& lock_;
-        std::unique_lock<std::mutex> wlock_;
-    };
-
-private:
-    struct alignas(64) Stripe {
-        std::atomic<int64_t> readers{0};
-    };
-
-    mutable Stripe stripes_[kNumStripes];
-    std::atomic<bool> writer_active_{false};
-    std::mutex writer_mu_;
-};
 
 class DB {
 public:
@@ -158,7 +93,8 @@ private:
     bool closed_ = false;
     bool has_rotated_wal_ = false;
 
-    mutable StripedRWLock rw_lock_;
+    mutable std::shared_mutex rw_lock_;
+    std::mutex close_mu_;
 
     // Group-commit write queue (decouples WAL fsync from rw_lock_ so reads never block on fsync).
     std::mutex gc_mu_;

@@ -11,18 +11,29 @@ std::unique_ptr<WAL> WAL::Open(const std::filesystem::path& path) {
     return std::unique_ptr<WAL>(new WAL(File::OpenAppendWrite(path)));
 }
 
+std::unique_ptr<WAL> WAL::OpenTruncate(const std::filesystem::path& path) {
+    return std::unique_ptr<WAL>(new WAL(File::OpenTruncateWrite(path)));
+}
+
+void WAL::ValidateRecordSize(size_t key_len, size_t value_len) {
+    if (key_len > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("key size exceeds limit");
+    }
+    if (value_len > static_cast<size_t>(kTombstoneMask - 1)) {
+        throw std::runtime_error("value size exceeds limit");
+    }
+    if (static_cast<uint64_t>(key_len) + static_cast<uint64_t>(value_len) > kMaxRecordSize) {
+        throw std::runtime_error("record size exceeds limit");
+    }
+}
+
 void WAL::EncodeRecord(
     std::vector<uint8_t>& out,
     std::string_view key,
     const uint8_t* value,
     size_t value_len,
     bool deleted) {
-    if (key.size() > std::numeric_limits<uint32_t>::max()) {
-        throw std::runtime_error("key size exceeds limit");
-    }
-    if (value_len > static_cast<size_t>(kTombstoneMask - 1)) {
-        throw std::runtime_error("value size exceeds limit");
-    }
+    ValidateRecordSize(key.size(), value_len);
 
     const uint32_t key_size = static_cast<uint32_t>(key.size());
     uint32_t encoded_value_size = static_cast<uint32_t>(value_len);
