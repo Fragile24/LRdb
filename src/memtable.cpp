@@ -7,100 +7,154 @@
 
 namespace lrdb {
 
-SkipList::SkipList(int max_level) : max_level_(std::clamp(max_level, 1, kMaxAllowedLevel)) {
-    auto head = std::make_unique<Node>();
-    head->forward.assign(static_cast<size_t>(max_level_), nullptr);
-    head_ = head.get();
-    nodes_.push_back(std::move(head));
+namespace {
+
+constexpr int kXorshiftLeftFirst = 13;
+constexpr int kXorshiftRight = 7;
+constexpr int kXorshiftLeftSecond = 17;
+
+void AssignBytes(std::vector<uint8_t> &destination, const uint8_t *value,
+                 size_t value_length) {
+  if (value_length > 0) {
+    destination.assign(value, value + value_length);
+  } else {
+    destination.clear();
+  }
+}
+
+} // namespace
+
+SkipList::SkipList(int max_level)
+    : max_level_(std::clamp(max_level, 1, kMaxAllowedLevel)) {
+  auto head = std::make_unique<Node>();
+  head->forward.assign(static_cast<size_t>(max_level_), nullptr);
+  head_ = head.get();
+  nodes_.push_back(std::move(head));
 }
 
 int SkipList::RandomLevel() noexcept {
-    rng_ ^= rng_ << 13;
-    rng_ ^= rng_ >> 7;
-    rng_ ^= rng_ << 17;
-    return std::min(1 + (std::countr_zero(rng_) >> 1), max_level_);
+  rng_state_ ^= rng_state_ << kXorshiftLeftFirst;
+  rng_state_ ^= rng_state_ >> kXorshiftRight;
+  rng_state_ ^= rng_state_ << kXorshiftLeftSecond;
+  const int trailing_zero_pairs = std::countr_zero(rng_state_) >> 1;
+  return std::min(1 + trailing_zero_pairs, max_level_);
+}
+
+SkipList::Node *
+SkipList::FindPredecessors(std::string_view key,
+                           PredecessorList &predecessors) const noexcept {
+  Node *current = head_;
+  for (int level_index = current_level_ - 1; level_index >= 0; --level_index) {
+    const size_t forward_slot = static_cast<size_t>(level_index);
+    while (current->forward[forward_slot] != nullptr &&
+           current->forward[forward_slot]->key < key) {
+      current = current->forward[forward_slot];
+    }
+    predecessors[forward_slot] = current;
+  }
+  return current->forward[0];
+}
+
+const SkipList::Node *
+SkipList::FindCandidate(std::string_view key) const noexcept {
+  const Node *current = head_;
+  for (int level_index = current_level_ - 1; level_index >= 0; --level_index) {
+    const size_t forward_slot = static_cast<size_t>(level_index);
+    while (current->forward[forward_slot] != nullptr &&
+           current->forward[forward_slot]->key < key) {
+      current = current->forward[forward_slot];
+    }
+  }
+  return current->forward[0];
+}
+
+SkipList::LookupOutcome
+SkipList::ClassifyCandidate(const Node *candidate,
+                            std::string_view key) noexcept {
+  if (candidate != nullptr && candidate->key == key) {
+    return LookupOutcome::FoundExisting;
+  }
+  return LookupOutcome::NotFound;
+}
+
+void SkipList::UpdateExistingNode(Node &node, const uint8_t *value,
+                                  size_t value_length, bool is_deleted) {
+  const int64_t previous_value_size = static_cast<int64_t>(node.value.size());
+  AssignBytes(node.value, value, value_length);
+  node.deleted = is_deleted;
+  size_bytes_ += static_cast<int64_t>(value_length) - previous_value_size;
+}
+
+void SkipList::InsertNewNode(std::string_view key, const uint8_t *value,
+                             size_t value_length, bool is_deleted,
+                             PredecessorList &predecessors) {
+  const int new_node_level = RandomLevel();
+  if (new_node_level > current_level_) {
+    for (int level_index = current_level_; level_index < new_node_level;
+         ++level_index) {
+      predecessors[static_cast<size_t>(level_index)] = head_;
+    }
+    current_level_ = new_node_level;
+  }
+
+  auto new_node = std::make_unique<Node>();
+  new_node->key.assign(key.data(), key.size());
+  AssignBytes(new_node->value, value, value_length);
+  new_node->deleted = is_deleted;
+  new_node->forward.assign(static_cast<size_t>(new_node_level), nullptr);
+
+  Node *raw_node = new_node.get();
+  for (int level_index = 0; level_index < new_node_level; ++level_index) {
+    const size_t forward_slot = static_cast<size_t>(level_index);
+    raw_node->forward[forward_slot] =
+        predecessors[forward_slot]->forward[forward_slot];
+    predecessors[forward_slot]->forward[forward_slot] = raw_node;
+  }
+  nodes_.push_back(std::move(new_node));
+  ++entry_count_;
+  size_bytes_ +=
+      static_cast<int64_t>(key.size()) + static_cast<int64_t>(value_length);
 }
 
 void SkipList::Put(Entry entry) {
-    Put(entry.key, entry.value.data(), entry.value.size(), entry.deleted);
+  Put(entry.key, entry.value.data(), entry.value.size(), entry.deleted);
 }
 
-void SkipList::Put(std::string_view key, const uint8_t* value, size_t value_len, bool deleted) {
-    if (key.size() > std::numeric_limits<uint32_t>::max() ||
-        value_len > std::numeric_limits<uint32_t>::max()) {
-        throw std::runtime_error("memtable entry size exceeds limit");
-    }
+void SkipList::Put(std::string_view key, const uint8_t *value,
+                   size_t value_length, bool is_deleted) {
+  if (key.size() > std::numeric_limits<uint32_t>::max() ||
+      value_length > std::numeric_limits<uint32_t>::max()) {
+    throw std::runtime_error("memtable entry size exceeds limit");
+  }
 
-    Node* update[kMaxAllowedLevel];
-    Node* curr = head_;
-    for (int i = level_ - 1; i >= 0; --i) {
-        while (curr->forward[static_cast<size_t>(i)] != nullptr &&
-               curr->forward[static_cast<size_t>(i)]->key < key) {
-            curr = curr->forward[static_cast<size_t>(i)];
-        }
-        update[i] = curr;
-    }
-
-    if (Node* next = curr->forward[0]; next != nullptr && next->key == key) {
-        const int64_t old_len = static_cast<int64_t>(next->value.size());
-        if (value_len > 0) {
-            next->value.assign(value, value + value_len);
-        } else {
-            next->value.clear();
-        }
-        next->deleted = deleted;
-        size_ += static_cast<int64_t>(value_len) - old_len;
-        return;
-    }
-
-    const int new_level = RandomLevel();
-    if (new_level > level_) {
-        for (int i = level_; i < new_level; ++i) {
-            update[i] = head_;
-        }
-        level_ = new_level;
-    }
-
-    auto node = std::make_unique<Node>();
-    node->key.assign(key.data(), key.size());
-    if (value_len > 0) {
-        node->value.assign(value, value + value_len);
-    }
-    node->deleted = deleted;
-    node->forward.assign(static_cast<size_t>(new_level), nullptr);
-
-    Node* raw = node.get();
-    for (int i = 0; i < new_level; ++i) {
-        raw->forward[static_cast<size_t>(i)] = update[i]->forward[static_cast<size_t>(i)];
-        update[i]->forward[static_cast<size_t>(i)] = raw;
-    }
-    nodes_.push_back(std::move(node));
-    ++count_;
-    size_ += static_cast<int64_t>(key.size()) + static_cast<int64_t>(value_len);
+  PredecessorList predecessors{};
+  Node *candidate = FindPredecessors(key, predecessors);
+  switch (ClassifyCandidate(candidate, key)) {
+  case LookupOutcome::FoundExisting:
+    UpdateExistingNode(*candidate, value, value_length, is_deleted);
+    return;
+  case LookupOutcome::NotFound:
+    InsertNewNode(key, value, value_length, is_deleted, predecessors);
+    return;
+  }
 }
 
 std::optional<Entry> SkipList::Get(std::string_view key) const {
-    const Node* curr = head_;
-    for (int i = level_ - 1; i >= 0; --i) {
-        while (curr->forward[static_cast<size_t>(i)] != nullptr &&
-               curr->forward[static_cast<size_t>(i)]->key < key) {
-            curr = curr->forward[static_cast<size_t>(i)];
-        }
-    }
-    const Node* next = curr->forward[0];
-    if (next == nullptr || next->key != key) {
-        return std::nullopt;
-    }
-    return Entry{next->key, next->value, next->deleted};
+  const Node *candidate = FindCandidate(key);
+  if (ClassifyCandidate(candidate, key) == LookupOutcome::NotFound) {
+    return std::nullopt;
+  }
+  return Entry{candidate->key, candidate->value, candidate->deleted};
 }
 
 std::vector<Entry> SkipList::Entries() const {
-    std::vector<Entry> entries;
-    entries.reserve(count_);
-    for (const Node* n = head_->forward[0]; n != nullptr; n = n->forward[0]) {
-        entries.push_back(Entry{n->key, n->value, n->deleted});
-    }
-    return entries;
+  std::vector<Entry> entries;
+  entries.reserve(entry_count_);
+  for (const Node *node = head_->forward[0]; node != nullptr;
+       node = node->forward[0]) {
+    entries.push_back(Entry{node->key, node->value, node->deleted});
+  }
+  return entries;
 }
 
-}  // namespace lrdb
+} // namespace lrdb

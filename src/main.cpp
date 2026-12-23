@@ -10,73 +10,114 @@
 
 namespace {
 
-std::atomic<lrdb::HttpServer*> g_server{nullptr};
-std::atomic<int> g_signal_active{0};
+constexpr const char *kWalPath = "wal.log";
+constexpr int kMaxSkipListLevel = 10;
+constexpr const char *kListenHost = "0.0.0.0";
+constexpr uint16_t kListenPort = 8080;
+constexpr const char *kPlainTextUtf8 = "text/plain; charset=utf-8";
 
-void HandleSignal(int) {
-    g_signal_active.fetch_add(1, std::memory_order_seq_cst);
-    if (auto* srv = g_server.load(std::memory_order_seq_cst)) srv->Stop();
-    g_signal_active.fetch_sub(1, std::memory_order_release);
+std::atomic<lrdb::HttpServer *> g_active_server{nullptr};
+std::atomic<int> g_in_flight_signals{0};
+
+void HandleTerminationSignal(int) {
+  g_in_flight_signals.fetch_add(1, std::memory_order_seq_cst);
+  if (lrdb::HttpServer *server =
+          g_active_server.load(std::memory_order_seq_cst)) {
+    server->Stop();
+  }
+  g_in_flight_signals.fetch_sub(1, std::memory_order_release);
 }
 
-void DetachSignalHandler() noexcept {
+class SignalHandlerRegistration {
+public:
+  explicit SignalHandlerRegistration(lrdb::HttpServer &server) noexcept {
+    g_active_server.store(&server, std::memory_order_seq_cst);
+    std::signal(SIGINT, HandleTerminationSignal);
+    std::signal(SIGTERM, HandleTerminationSignal);
+  }
+
+  ~SignalHandlerRegistration() noexcept {
     std::signal(SIGINT, SIG_DFL);
     std::signal(SIGTERM, SIG_DFL);
-    g_server.store(nullptr, std::memory_order_seq_cst);
-    while (g_signal_active.load(std::memory_order_seq_cst) > 0) std::this_thread::yield();
+    g_active_server.store(nullptr, std::memory_order_seq_cst);
+    while (g_in_flight_signals.load(std::memory_order_seq_cst) > 0) {
+      std::this_thread::yield();
+    }
+  }
+
+  SignalHandlerRegistration(const SignalHandlerRegistration &) = delete;
+  SignalHandlerRegistration &
+  operator=(const SignalHandlerRegistration &) = delete;
+};
+
+void RegisterRoutes(lrdb::HttpServer &server, lrdb::DB &store) {
+  server.Handle(
+      "POST", "/put",
+      [&store](const lrdb::HttpRequest &request) -> lrdb::HttpResponse {
+        lrdb::PutRequest put_request;
+        try {
+          put_request = lrdb::ParsePutRequest(request.body);
+        } catch (const std::exception &error) {
+          return lrdb::HttpResponse{400, kPlainTextUtf8,
+                                    std::string(error.what()) + "\n"};
+        }
+        if (put_request.key.empty()) {
+          return lrdb::HttpResponse{400, kPlainTextUtf8,
+                                    "key cannot be empty\n"};
+        }
+        try {
+          store.Put(std::string_view(put_request.key),
+                    std::string_view(put_request.value));
+        } catch (const std::exception &error) {
+          return lrdb::HttpResponse{500, kPlainTextUtf8,
+                                    std::string(error.what()) + "\n"};
+        }
+        return lrdb::HttpResponse{200, kPlainTextUtf8, "OK\n"};
+      });
+
+  server.Handle(
+      "GET", "/get",
+      [&store](const lrdb::HttpRequest &request) -> lrdb::HttpResponse {
+        const std::optional<std::string> key = request.QueryParam("key");
+        if (!key.has_value() || key->empty()) {
+          return lrdb::HttpResponse{400, kPlainTextUtf8,
+                                    "missing key parameter\n"};
+        }
+        std::optional<std::string> value = store.GetString(*key);
+        if (!value.has_value()) {
+          return lrdb::HttpResponse{404, kPlainTextUtf8, "key not found\n"};
+        }
+        return lrdb::HttpResponse{200, "text/plain", std::move(*value)};
+      });
 }
 
-}  // namespace
+} // namespace
 
 int main() {
-    std::unique_ptr<lrdb::DB> store;
+  std::unique_ptr<lrdb::DB> store;
+  try {
+    store = lrdb::DB::Open(kWalPath, kMaxSkipListLevel);
+  } catch (const std::exception &error) {
+    std::cerr << "failed to open database: " << error.what() << '\n';
+    return 1;
+  }
+
+  lrdb::HttpServer server;
+  RegisterRoutes(server, *store);
+
+  try {
+    server.Bind(kListenHost, kListenPort);
+    SignalHandlerRegistration signal_registration(server);
+    std::cout << "LRdb serving HTTP API on :" << kListenPort << std::endl;
+    server.Serve();
+    store->Close();
+  } catch (const std::exception &error) {
+    std::cerr << "server error: " << error.what() << '\n';
     try {
-        store = lrdb::DB::Open("wal.log", 10);
-    } catch (const std::exception& e) {
-        std::cerr << "failed to open database: " << e.what() << '\n';
-        return 1;
+      store->Close();
+    } catch (...) {
     }
-
-    lrdb::HttpServer server;
-    server.Handle("POST", "/put", [&store](const lrdb::HttpRequest& req) -> lrdb::HttpResponse {
-        lrdb::PutRequest put;
-        try {
-            put = lrdb::ParsePutRequest(req.body);
-        } catch (const std::exception& e) {
-            return {400, "text/plain; charset=utf-8", std::string(e.what()) + "\n"};
-        }
-        if (put.key.empty()) return {400, "text/plain; charset=utf-8", "key cannot be empty\n"};
-        try {
-            store->Put(std::string_view(put.key), std::string_view(put.value));
-        } catch (const std::exception& e) {
-            return {500, "text/plain; charset=utf-8", std::string(e.what()) + "\n"};
-        }
-        return {200, "text/plain; charset=utf-8", "OK\n"};
-    });
-
-    server.Handle("GET", "/get", [&store](const lrdb::HttpRequest& req) -> lrdb::HttpResponse {
-        auto key = req.QueryParam("key");
-        if (!key || key->empty()) return {400, "text/plain; charset=utf-8", "missing key parameter\n"};
-        auto val = store->GetString(*key);
-        if (!val) return {404, "text/plain; charset=utf-8", "key not found\n"};
-        return {200, "text/plain", std::move(*val)};
-    });
-
-    try {
-        constexpr uint16_t kPort = 8080;
-        server.Bind("0.0.0.0", kPort);
-        g_server.store(&server, std::memory_order_seq_cst);
-        std::signal(SIGINT, HandleSignal);
-        std::signal(SIGTERM, HandleSignal);
-        std::cout << "LRdb serving HTTP API on :" << kPort << std::endl;
-        server.Serve();
-        DetachSignalHandler();
-        store->Close();
-    } catch (const std::exception& e) {
-        DetachSignalHandler();
-        std::cerr << "server error: " << e.what() << '\n';
-        try { store->Close(); } catch (...) {}
-        return 1;
-    }
-    return 0;
+    return 1;
+  }
+  return 0;
 }

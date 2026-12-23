@@ -19,177 +19,331 @@ namespace lrdb {
 
 namespace {
 
-constexpr std::array<uint32_t, 256> MakeCrc32Table() noexcept {
-    std::array<uint32_t, 256> t{};
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t c = i;
-        for (int j = 0; j < 8; ++j) c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-        t[i] = c;
+constexpr size_t kCrc32TableSize = 256;
+constexpr int kBitsPerByte = 8;
+constexpr uint32_t kCrc32ReflectedPolynomial = 0xEDB88320U;
+constexpr uint32_t kCrc32Mask = 0xFFFFFFFFU;
+
+constexpr std::array<uint32_t, kCrc32TableSize> MakeCrc32Table() noexcept {
+  std::array<uint32_t, kCrc32TableSize> table{};
+  for (uint32_t byte_value = 0; byte_value < kCrc32TableSize; ++byte_value) {
+    uint32_t entry = byte_value;
+    for (int bit = 0; bit < kBitsPerByte; ++bit) {
+      if ((entry & 1U) != 0U) {
+        entry = kCrc32ReflectedPolynomial ^ (entry >> 1);
+      } else {
+        entry >>= 1;
+      }
     }
-    return t;
+    table[byte_value] = entry;
+  }
+  return table;
 }
 
 constexpr auto kCrc32Table = MakeCrc32Table();
 
-[[noreturn]] void ThrowSys(const std::string& ctx) {
+[[noreturn]] void ThrowSystemError(const std::string &context) {
 #ifdef _WIN32
-    std::error_code ec(static_cast<int>(GetLastError()), std::system_category());
+  const std::error_code error_code(static_cast<int>(GetLastError()),
+                                   std::system_category());
 #else
-    std::error_code ec(errno, std::generic_category());
+  const std::error_code error_code(errno, std::generic_category());
 #endif
-    throw std::runtime_error(ctx + ": " + ec.message());
+  throw std::runtime_error(context + ": " + error_code.message());
 }
 
-}  // namespace
-
-uint32_t Crc32Update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
-    uint32_t c = crc ^ 0xFFFFFFFFU;
-    for (size_t i = 0; i < len; ++i) c = kCrc32Table[(c ^ data[i]) & 0xFFU] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFU;
+#ifdef _WIN32
+DWORD DesiredAccessFor(FileOpenMode mode) noexcept {
+  switch (mode) {
+  case FileOpenMode::AppendWrite:
+    return FILE_APPEND_DATA;
+  case FileOpenMode::TruncateWrite:
+    return GENERIC_WRITE;
+  case FileOpenMode::ReadOnly:
+    return GENERIC_READ;
+  }
+  return GENERIC_READ;
 }
 
-uint32_t Crc32IEEE(const uint8_t* data, size_t len) noexcept { return Crc32Update(0, data, len); }
-
-File::~File() noexcept { try { Close(); } catch (...) {} }
-
-File::File(File&& other) noexcept {
-#ifdef _WIN32
-    handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
-#else
-    fd_ = std::exchange(other.fd_, -1);
-#endif
+DWORD CreationDispositionFor(FileOpenMode mode) noexcept {
+  switch (mode) {
+  case FileOpenMode::AppendWrite:
+    return OPEN_ALWAYS;
+  case FileOpenMode::TruncateWrite:
+    return CREATE_ALWAYS;
+  case FileOpenMode::ReadOnly:
+    return OPEN_EXISTING;
+  }
+  return OPEN_EXISTING;
 }
 
-File& File::operator=(File&& other) noexcept {
-    if (this != &other) {
-        try { Close(); } catch (...) {}
-#ifdef _WIN32
-        handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
+DWORD ClampWin32ChunkSize(size_t remaining_bytes) noexcept {
+  return static_cast<DWORD>(
+      std::min<size_t>(remaining_bytes, std::numeric_limits<DWORD>::max()));
+}
 #else
-        fd_ = std::exchange(other.fd_, -1);
+int OpenFlagsFor(FileOpenMode mode) noexcept {
+  switch (mode) {
+  case FileOpenMode::AppendWrite:
+    return O_CREAT | O_APPEND | O_WRONLY;
+  case FileOpenMode::TruncateWrite:
+    return O_CREAT | O_TRUNC | O_WRONLY;
+  case FileOpenMode::ReadOnly:
+    return O_RDONLY;
+  }
+  return O_RDONLY;
+}
 #endif
+
+} // namespace
+
+uint32_t Crc32Update(uint32_t running_crc, const uint8_t *data,
+                     size_t length) noexcept {
+  uint32_t crc = running_crc ^ kCrc32Mask;
+  for (size_t index = 0; index < length; ++index) {
+    const uint8_t table_index =
+        static_cast<uint8_t>((crc ^ data[index]) & 0xFFU);
+    crc = kCrc32Table[table_index] ^ (crc >> kBitsPerByte);
+  }
+  return crc ^ kCrc32Mask;
+}
+
+uint32_t Crc32IEEE(const uint8_t *data, size_t length) noexcept {
+  return Crc32Update(0, data, length);
+}
+
+File::~File() noexcept {
+  try {
+    Close();
+  } catch (...) {
+  }
+}
+
+void File::MoveHandleFrom(File &&other) noexcept {
+#ifdef _WIN32
+  handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
+#else
+  fd_ = std::exchange(other.fd_, -1);
+#endif
+  state_ = std::exchange(other.state_, FileState::Closed);
+}
+
+File::File(File &&other) noexcept { MoveHandleFrom(std::move(other)); }
+
+File &File::operator=(File &&other) noexcept {
+  if (this != &other) {
+    try {
+      Close();
+    } catch (...) {
     }
-    return *this;
+    MoveHandleFrom(std::move(other));
+  }
+  return *this;
 }
 
-bool File::IsOpen() const noexcept {
+void File::EnsureOpen(const char *operation) const {
+  if (state_ != FileState::Open) {
+    throw std::runtime_error(std::string(operation) + ": file is closed");
+  }
+}
+
+File File::OpenWithMode(const std::filesystem::path &path, FileOpenMode mode) {
+  File file;
 #ifdef _WIN32
-    return handle_ != INVALID_HANDLE_VALUE;
+  constexpr DWORD kShareMode =
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  file.handle_ =
+      CreateFileW(path.c_str(), DesiredAccessFor(mode), kShareMode, nullptr,
+                  CreationDispositionFor(mode), FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file.handle_ == INVALID_HANDLE_VALUE) {
+    ThrowSystemError("open " + path.string());
+  }
 #else
-    return fd_ >= 0;
+  constexpr mode_t kDefaultFilePermissions = 0644;
+  file.fd_ = ::open(path.c_str(), OpenFlagsFor(mode), kDefaultFilePermissions);
+  if (file.fd_ < 0) {
+    ThrowSystemError("open " + path.string());
+  }
 #endif
+  file.state_ = FileState::Open;
+  return file;
 }
 
-File File::OpenMode(const std::filesystem::path& path, int mode) {
-    File f;
+File File::OpenAppendWrite(const std::filesystem::path &path) {
+  return OpenWithMode(path, FileOpenMode::AppendWrite);
+}
+
+File File::OpenTruncateWrite(const std::filesystem::path &path) {
+  return OpenWithMode(path, FileOpenMode::TruncateWrite);
+}
+
+File File::OpenReadOnly(const std::filesystem::path &path) {
+  return OpenWithMode(path, FileOpenMode::ReadOnly);
+}
+
+void File::WriteAll(const uint8_t *data, size_t length) {
+  if (length == 0) {
+    return;
+  }
+  EnsureOpen("write file");
+  size_t bytes_written_total = 0;
+  while (bytes_written_total < length) {
+    const size_t remaining_bytes = length - bytes_written_total;
 #ifdef _WIN32
-    const DWORD access = mode == 0 ? FILE_APPEND_DATA : (mode == 1 ? GENERIC_WRITE : GENERIC_READ);
-    const DWORD disp = mode == 0 ? OPEN_ALWAYS : (mode == 1 ? CREATE_ALWAYS : OPEN_EXISTING);
-    f.handle_ = CreateFileW(path.c_str(), access,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f.handle_ == INVALID_HANDLE_VALUE) ThrowSys("open " + path.string());
+    DWORD bytes_written = 0;
+    if (!WriteFile(handle_, data + bytes_written_total,
+                   ClampWin32ChunkSize(remaining_bytes), &bytes_written,
+                   nullptr)) {
+      ThrowSystemError("write file");
+    }
+    if (bytes_written == 0) {
+      throw std::runtime_error("write file: zero bytes written");
+    }
+    bytes_written_total += bytes_written;
 #else
-    const int flags = mode == 0 ? (O_CREAT | O_APPEND | O_WRONLY)
-                    : (mode == 1 ? (O_CREAT | O_TRUNC | O_WRONLY) : O_RDONLY);
-    f.fd_ = ::open(path.c_str(), flags, 0644);
-    if (f.fd_ < 0) ThrowSys("open " + path.string());
+    const ssize_t bytes_written =
+        ::write(fd_, data + bytes_written_total, remaining_bytes);
+    if (bytes_written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ThrowSystemError("write file");
+    }
+    if (bytes_written == 0) {
+      throw std::runtime_error("write file: zero bytes written");
+    }
+    bytes_written_total += static_cast<size_t>(bytes_written);
 #endif
-    return f;
+  }
 }
 
-File File::OpenAppendWrite(const std::filesystem::path& p) { return OpenMode(p, 0); }
-File File::OpenTruncateWrite(const std::filesystem::path& p) { return OpenMode(p, 1); }
-File File::OpenReadOnly(const std::filesystem::path& p) { return OpenMode(p, 2); }
-
-void File::WriteAll(const uint8_t* data, size_t len) {
-    for (size_t done = 0; done < len;) {
+size_t File::ReadFull(uint8_t *buffer, size_t length) {
+  if (length == 0) {
+    return 0;
+  }
+  EnsureOpen("read file");
+  size_t bytes_read_total = 0;
+  while (bytes_read_total < length) {
+    const size_t remaining_bytes = length - bytes_read_total;
 #ifdef _WIN32
-        DWORD n = 0;
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, std::numeric_limits<DWORD>::max()));
-        if (!WriteFile(handle_, data + done, chunk, &n, nullptr)) ThrowSys("write file");
-        if (n == 0) throw std::runtime_error("write file: zero bytes written");
-        done += n;
+    DWORD bytes_read = 0;
+    if (!ReadFile(handle_, buffer + bytes_read_total,
+                  ClampWin32ChunkSize(remaining_bytes), &bytes_read, nullptr)) {
+      ThrowSystemError("read file");
+    }
+    if (bytes_read == 0) {
+      break;
+    }
+    bytes_read_total += bytes_read;
 #else
-        const ssize_t n = ::write(fd_, data + done, len - done);
-        if (n < 0) { if (errno == EINTR) continue; ThrowSys("write file"); }
-        if (n == 0) throw std::runtime_error("write file: zero bytes written");
-        done += static_cast<size_t>(n);
+    const ssize_t bytes_read =
+        ::read(fd_, buffer + bytes_read_total, remaining_bytes);
+    if (bytes_read < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ThrowSystemError("read file");
+    }
+    if (bytes_read == 0) {
+      break;
+    }
+    bytes_read_total += static_cast<size_t>(bytes_read);
 #endif
-    }
+  }
+  return bytes_read_total;
 }
 
-size_t File::ReadFull(uint8_t* buf, size_t len) {
-    size_t done = 0;
-    while (done < len) {
+void File::ReadAt(uint8_t *buffer, size_t length, uint64_t offset) const {
+  if (length == 0) {
+    return;
+  }
+  EnsureOpen("read file at offset");
 #ifdef _WIN32
-        DWORD n = 0;
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, std::numeric_limits<DWORD>::max()));
-        if (!ReadFile(handle_, buf + done, chunk, &n, nullptr)) ThrowSys("read file");
-        if (n == 0) break;
-        done += n;
+  std::lock_guard<std::mutex> lock(read_mutex_);
+  LARGE_INTEGER seek_position{};
+  seek_position.QuadPart = static_cast<LONGLONG>(offset);
+  if (!SetFilePointerEx(handle_, seek_position, nullptr, FILE_BEGIN)) {
+    ThrowSystemError("seek file");
+  }
+  size_t bytes_read_total = 0;
+  while (bytes_read_total < length) {
+    const size_t remaining_bytes = length - bytes_read_total;
+    DWORD bytes_read = 0;
+    if (!ReadFile(handle_, buffer + bytes_read_total,
+                  ClampWin32ChunkSize(remaining_bytes), &bytes_read, nullptr)) {
+      ThrowSystemError("read file");
+    }
+    if (bytes_read == 0) {
+      throw std::runtime_error("unexpected EOF while reading file");
+    }
+    bytes_read_total += bytes_read;
+  }
 #else
-        const ssize_t n = ::read(fd_, buf + done, len - done);
-        if (n < 0) { if (errno == EINTR) continue; ThrowSys("read file"); }
-        if (n == 0) break;
-        done += static_cast<size_t>(n);
-#endif
+  size_t bytes_read_total = 0;
+  while (bytes_read_total < length) {
+    const ssize_t bytes_read =
+        ::pread(fd_, buffer + bytes_read_total, length - bytes_read_total,
+                static_cast<off_t>(offset + bytes_read_total));
+    if (bytes_read < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ThrowSystemError("pread file");
     }
-    return done;
-}
-
-void File::ReadAt(uint8_t* buf, size_t len, uint64_t offset) const {
-    if (len == 0) return;
-#ifdef _WIN32
-    std::lock_guard<std::mutex> lock(read_mu_);
-    LARGE_INTEGER pos{};
-    pos.QuadPart = static_cast<LONGLONG>(offset);
-    if (!SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN)) ThrowSys("seek file");
-    for (size_t done = 0; done < len;) {
-        DWORD n = 0;
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, std::numeric_limits<DWORD>::max()));
-        if (!ReadFile(handle_, buf + done, chunk, &n, nullptr)) ThrowSys("read file");
-        if (n == 0) throw std::runtime_error("unexpected EOF while reading file");
-        done += n;
+    if (bytes_read == 0) {
+      throw std::runtime_error("unexpected EOF while reading file");
     }
-#else
-    for (size_t done = 0; done < len;) {
-        const ssize_t n = ::pread(fd_, buf + done, len - done, static_cast<off_t>(offset + done));
-        if (n < 0) { if (errno == EINTR) continue; ThrowSys("pread file"); }
-        if (n == 0) throw std::runtime_error("unexpected EOF while reading file");
-        done += static_cast<size_t>(n);
-    }
+    bytes_read_total += static_cast<size_t>(bytes_read);
+  }
 #endif
 }
 
 uint64_t File::Size() const {
+  EnsureOpen("get file size");
 #ifdef _WIN32
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(handle_, &sz)) ThrowSys("get file size");
-    return static_cast<uint64_t>(sz.QuadPart);
+  LARGE_INTEGER file_size{};
+  if (!GetFileSizeEx(handle_, &file_size)) {
+    ThrowSystemError("get file size");
+  }
+  return static_cast<uint64_t>(file_size.QuadPart);
 #else
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0) ThrowSys("fstat file");
-    return static_cast<uint64_t>(st.st_size);
+  struct stat file_stat{};
+  if (::fstat(fd_, &file_stat) != 0) {
+    ThrowSystemError("fstat file");
+  }
+  return static_cast<uint64_t>(file_stat.st_size);
 #endif
 }
 
 void File::Sync() {
+  EnsureOpen("sync file");
 #ifdef _WIN32
-    if (!FlushFileBuffers(handle_)) ThrowSys("sync file");
+  if (!FlushFileBuffers(handle_)) {
+    ThrowSystemError("sync file");
+  }
 #else
-    if (::fsync(fd_) != 0) ThrowSys("fsync file");
+  if (::fsync(fd_) != 0) {
+    ThrowSystemError("fsync file");
+  }
 #endif
 }
 
 void File::Close() {
+  if (state_ == FileState::Closed) {
+    return;
+  }
+  state_ = FileState::Closed;
 #ifdef _WIN32
-    if (handle_ != INVALID_HANDLE_VALUE && !CloseHandle(std::exchange(handle_, INVALID_HANDLE_VALUE))) {
-        ThrowSys("close file");
-    }
+  const HANDLE handle_to_close = std::exchange(handle_, INVALID_HANDLE_VALUE);
+  if (!CloseHandle(handle_to_close)) {
+    ThrowSystemError("close file");
+  }
 #else
-    if (fd_ >= 0 && ::close(std::exchange(fd_, -1)) != 0) ThrowSys("close file");
+  const int fd_to_close = std::exchange(fd_, -1);
+  if (::close(fd_to_close) != 0) {
+    ThrowSystemError("close file");
+  }
 #endif
 }
 
-}  // namespace lrdb
+} // namespace lrdb

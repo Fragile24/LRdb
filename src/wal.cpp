@@ -7,98 +7,202 @@
 
 namespace lrdb {
 
-std::unique_ptr<WAL> WAL::Open(const std::filesystem::path& path) {
-    return std::unique_ptr<WAL>(new WAL(File::OpenAppendWrite(path)));
+namespace {
+
+constexpr size_t kChecksumOffset = 0;
+constexpr size_t kKeyLengthOffset = 4;
+constexpr size_t kValueHeaderOffset = 8;
+constexpr size_t kRecordHeaderSize = 12;
+constexpr size_t kChecksumCoveredOffset = kKeyLengthOffset;
+constexpr size_t kChecksumCoveredHeaderSize =
+    kRecordHeaderSize - kChecksumCoveredOffset;
+
+enum class WalRecordDecodeStatus : uint8_t {
+  Ok,
+  TruncatedTail,
+  RecordTooLarge,
+  ChecksumMismatch,
+};
+
+struct DecodedWalRecord {
+  WalRecordDecodeStatus status = WalRecordDecodeStatus::TruncatedTail;
+  std::string_view key;
+  const uint8_t *value = nullptr;
+  size_t value_length = 0;
+  RecordKind kind = RecordKind::Value;
+  size_t total_bytes = 0;
+};
+
+DecodedWalRecord MakeDecodeFailure(WalRecordDecodeStatus status) noexcept {
+  return DecodedWalRecord{status, {}, nullptr, 0, RecordKind::Value, 0};
 }
 
-std::unique_ptr<WAL> WAL::OpenTruncate(const std::filesystem::path& path) {
-    return std::unique_ptr<WAL>(new WAL(File::OpenTruncateWrite(path)));
+DecodedWalRecord DecodeNextRecord(const uint8_t *buffer, size_t total_bytes,
+                                  size_t offset) noexcept {
+  const size_t remaining_bytes = total_bytes - offset;
+  if (remaining_bytes < kRecordHeaderSize) {
+    return MakeDecodeFailure(WalRecordDecodeStatus::TruncatedTail);
+  }
+
+  const uint8_t *header = buffer + offset;
+  const uint32_t expected_checksum = DecodeBE32(header + kChecksumOffset);
+  const uint32_t key_length = DecodeBE32(header + kKeyLengthOffset);
+  const DecodedValueHeader value_header =
+      DecodeValueHeader(DecodeBE32(header + kValueHeaderOffset));
+
+  const uint64_t payload_bytes = static_cast<uint64_t>(key_length) +
+                                 static_cast<uint64_t>(value_header.length);
+  if (payload_bytes > WAL::kMaxRecordSize) {
+    return MakeDecodeFailure(WalRecordDecodeStatus::RecordTooLarge);
+  }
+  if (remaining_bytes - kRecordHeaderSize < payload_bytes) {
+    return MakeDecodeFailure(WalRecordDecodeStatus::TruncatedTail);
+  }
+
+  const size_t covered_bytes =
+      kChecksumCoveredHeaderSize + static_cast<size_t>(payload_bytes);
+  const uint32_t actual_checksum =
+      Crc32IEEE(header + kChecksumCoveredOffset, covered_bytes);
+  if (actual_checksum != expected_checksum) {
+    return MakeDecodeFailure(WalRecordDecodeStatus::ChecksumMismatch);
+  }
+
+  const uint8_t *payload = header + kRecordHeaderSize;
+  return DecodedWalRecord{
+      WalRecordDecodeStatus::Ok,
+      std::string_view(reinterpret_cast<const char *>(payload), key_length),
+      payload + key_length,
+      value_header.length,
+      value_header.kind,
+      kRecordHeaderSize + static_cast<size_t>(payload_bytes),
+  };
 }
 
-void WAL::ValidateRecordSize(size_t key_len, size_t value_len) {
-    if (key_len > std::numeric_limits<uint32_t>::max()) {
-        throw std::runtime_error("key size exceeds limit");
+} // namespace
+
+std::unique_ptr<WAL> WAL::Open(const std::filesystem::path &path) {
+  return std::unique_ptr<WAL>(new WAL(File::OpenAppendWrite(path)));
+}
+
+std::unique_ptr<WAL> WAL::OpenTruncate(const std::filesystem::path &path) {
+  return std::unique_ptr<WAL>(new WAL(File::OpenTruncateWrite(path)));
+}
+
+void WAL::ValidateRecordSize(size_t key_length, size_t value_length) {
+  if (key_length > std::numeric_limits<uint32_t>::max()) {
+    throw std::runtime_error("key size exceeds limit");
+  }
+  if (value_length > static_cast<size_t>(kMaxEncodedValueLength)) {
+    throw std::runtime_error("value size exceeds limit");
+  }
+  const uint64_t payload_bytes =
+      static_cast<uint64_t>(key_length) + static_cast<uint64_t>(value_length);
+  if (payload_bytes > kMaxRecordSize) {
+    throw std::runtime_error("record size exceeds limit");
+  }
+}
+
+void WAL::EncodeRecord(std::vector<uint8_t> &output, std::string_view key,
+                       const uint8_t *value, size_t value_length,
+                       bool is_deleted) {
+  ValidateRecordSize(key.size(), value_length);
+
+  const RecordKind kind = RecordKindFromDeletedFlag(is_deleted);
+  const uint32_t encoded_value_header =
+      EncodeValueHeader(static_cast<uint32_t>(value_length), kind);
+
+  const size_t base_offset = output.size();
+  const size_t record_bytes = kRecordHeaderSize + key.size() + value_length;
+  output.resize(base_offset + record_bytes);
+  uint8_t *destination = output.data() + base_offset;
+
+  EncodeBE32(destination + kKeyLengthOffset, static_cast<uint32_t>(key.size()));
+  EncodeBE32(destination + kValueHeaderOffset, encoded_value_header);
+
+  uint8_t *payload = destination + kRecordHeaderSize;
+  if (!key.empty()) {
+    std::memcpy(payload, key.data(), key.size());
+  }
+  if (value_length > 0) {
+    std::memcpy(payload + key.size(), value, value_length);
+  }
+
+  const uint32_t checksum = Crc32IEEE(destination + kChecksumCoveredOffset,
+                                      record_bytes - kChecksumCoveredOffset);
+  EncodeBE32(destination + kChecksumOffset, checksum);
+}
+
+void WAL::Write(const Entry &entry) {
+  write_buffer_.clear();
+  EncodeRecord(write_buffer_, entry.key, entry.value.data(), entry.value.size(),
+               entry.deleted);
+  WriteRaw(write_buffer_.data(), write_buffer_.size(), true);
+}
+
+void WAL::WriteRaw(const uint8_t *data, size_t length, bool sync_to_disk) {
+  if (length > 0) {
+    file_.WriteAll(data, length);
+  }
+  if (sync_to_disk) {
+    file_.Sync();
+  }
+}
+
+void WAL::ReplayRaw(const std::filesystem::path &path,
+                    const std::function<void(std::string_view, const uint8_t *,
+                                             size_t, bool)> &apply) {
+  std::error_code error_code;
+  const bool wal_exists = std::filesystem::exists(path, error_code);
+  if (error_code) {
+    throw std::runtime_error("stat WAL " + path.string() + ": " +
+                             error_code.message());
+  }
+  if (!wal_exists) {
+    return;
+  }
+
+  File file = File::OpenReadOnly(path);
+  const uint64_t file_size = file.Size();
+  if (file_size > std::numeric_limits<size_t>::max()) {
+    throw std::runtime_error("WAL exceeds address space");
+  }
+
+  std::vector<uint8_t> buffer(static_cast<size_t>(file_size));
+  const size_t total_bytes = file.ReadFull(buffer.data(), buffer.size());
+
+  uint64_t record_index = 0;
+  size_t offset = 0;
+  while (offset < total_bytes) {
+    const DecodedWalRecord record =
+        DecodeNextRecord(buffer.data(), total_bytes, offset);
+    switch (record.status) {
+    case WalRecordDecodeStatus::TruncatedTail:
+      return;
+    case WalRecordDecodeStatus::RecordTooLarge:
+      throw std::runtime_error("record size exceeds limit");
+    case WalRecordDecodeStatus::ChecksumMismatch:
+      throw std::runtime_error("corruption detected at record " +
+                               std::to_string(record_index));
+    case WalRecordDecodeStatus::Ok:
+      apply(record.key, record.value, record.value_length,
+            IsTombstone(record.kind));
+      offset += record.total_bytes;
+      ++record_index;
+      break;
     }
-    if (value_len > static_cast<size_t>(kTombstoneMask - 1)) {
-        throw std::runtime_error("value size exceeds limit");
+  }
+}
+
+void WAL::Replay(const std::filesystem::path &path,
+                 const std::function<void(Entry)> &apply) {
+  ReplayRaw(path, [&apply](std::string_view key, const uint8_t *value,
+                           size_t value_length, bool is_deleted) {
+    std::vector<uint8_t> copied_value;
+    if (value_length > 0) {
+      copied_value.assign(value, value + value_length);
     }
-    if (static_cast<uint64_t>(key_len) + static_cast<uint64_t>(value_len) > kMaxRecordSize) {
-        throw std::runtime_error("record size exceeds limit");
-    }
+    apply(Entry{std::string(key), std::move(copied_value), is_deleted});
+  });
 }
 
-void WAL::EncodeRecord(
-    std::vector<uint8_t>& out, std::string_view key,
-    const uint8_t* value, size_t value_len, bool deleted) {
-    ValidateRecordSize(key.size(), value_len);
-
-    uint32_t enc_val = static_cast<uint32_t>(value_len) | (deleted ? kTombstoneMask : 0U);
-    const size_t base = out.size();
-    const size_t record_len = 12 + key.size() + value_len;
-    out.resize(base + record_len);
-    uint8_t* dst = out.data() + base;
-
-    EncodeBE32(dst + 4, static_cast<uint32_t>(key.size()));
-    EncodeBE32(dst + 8, enc_val);
-    if (!key.empty()) std::memcpy(dst + 12, key.data(), key.size());
-    if (value_len > 0) std::memcpy(dst + 12 + key.size(), value, value_len);
-    EncodeBE32(dst, Crc32IEEE(dst + 4, record_len - 4));
-}
-
-void WAL::Write(const Entry& entry) {
-    write_buf_.clear();
-    EncodeRecord(write_buf_, entry.key, entry.value.data(), entry.value.size(), entry.deleted);
-    WriteRaw(write_buf_.data(), write_buf_.size(), true);
-}
-
-void WAL::WriteRaw(const uint8_t* data, size_t len, bool sync) {
-    if (len > 0) file_.WriteAll(data, len);
-    if (sync) file_.Sync();
-}
-
-void WAL::ReplayRaw(
-    const std::filesystem::path& path,
-    const std::function<void(std::string_view, const uint8_t*, size_t, bool)>& apply) {
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        if (ec) throw std::runtime_error("stat WAL " + path.string() + ": " + ec.message());
-        return;
-    }
-
-    File f = File::OpenReadOnly(path);
-    const uint64_t sz = f.Size();
-    if (sz > std::numeric_limits<size_t>::max()) {
-        throw std::runtime_error("WAL exceeds address space");
-    }
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    const size_t total = f.ReadFull(buf.data(), buf.size());
-
-    for (uint64_t idx = 0, off = 0; off < total; ++idx) {
-        if (total - off < 12) return;
-        const uint8_t* hdr = buf.data() + off;
-        const uint32_t checksum = DecodeBE32(hdr);
-        const uint32_t klen = DecodeBE32(hdr + 4);
-        uint32_t vlen = DecodeBE32(hdr + 8);
-        const bool deleted = (vlen & kTombstoneMask) != 0;
-        vlen &= ~kTombstoneMask;
-
-        const uint64_t payload = static_cast<uint64_t>(klen) + static_cast<uint64_t>(vlen);
-        if (payload > kMaxRecordSize) throw std::runtime_error("record size exceeds limit");
-        if (total - off - 12 < payload) return;
-
-        if (Crc32IEEE(hdr + 4, static_cast<size_t>(8 + payload)) != checksum) {
-            throw std::runtime_error("corruption detected at record " + std::to_string(idx));
-        }
-        const uint8_t* p = hdr + 12;
-        apply(std::string_view(reinterpret_cast<const char*>(p), klen), p + klen, vlen, deleted);
-        off += 12 + payload;
-    }
-}
-
-void WAL::Replay(const std::filesystem::path& path, const std::function<void(Entry)>& apply) {
-    ReplayRaw(path, [&apply](std::string_view k, const uint8_t* v, size_t n, bool del) {
-        apply(Entry{std::string(k), n > 0 ? std::vector<uint8_t>(v, v + n) : std::vector<uint8_t>{}, del});
-    });
-}
-
-}  // namespace lrdb
+} // namespace lrdb
